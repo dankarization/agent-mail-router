@@ -59,6 +59,17 @@ Invalid completion text returns `summary_text_invalid` with a bounded `validatio
 object: topic index, field, actual length, minimum/maximum and a fixed reason.
 Malformed JSON returns `summary_json_invalid` with line/column/position and a
 serializer/escaping hint; invalid base64/UTF-8 returns `summary_encoding_invalid`.
+A literal control character is reported as `invalid_control_character`; JSON remains
+strict (no sanitization or permissive parse). For an existing pending batch only,
+JSON/encoding rejection returns `retryable=true`, `batch_retained=true` and
+`next_action=correct_result_only` without creating an operational error alert.
+Correct the input using a JSON serializer, then retry the same batch. An abandoned
+batch remains visible as `summary_pending` to the watchdog. Missing/completed batch
+validation, completion conflicts, storage failures and delivery errors retain the
+operational error path. Existing sent alerts and receipts are never rewritten.
+Generate JSON with `json.dumps` and pass it as an argv element to the helper using
+`subprocess.run([...], check=True)`; do not hand-assemble JSON inside shell quotes.
+
 No candidate text, decoder excerpt or exception payload is echoed or journaled.
 These remain errors (exit 1), including after an earlier successful completion.
 

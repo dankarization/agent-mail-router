@@ -81,10 +81,13 @@ def parse_completion(raw, encoded=False):
     try:
         return json.loads(raw)
     except json.JSONDecodeError as exc:
+        control = exc.msg.startswith("Invalid control character")
         raise MailError("summary_json_invalid", {
             "line": exc.lineno, "column": exc.colno, "position": exc.pos,
-            "reason": "invalid_escape" if exc.msg.startswith(("Invalid \\escape", "Invalid \\u")) else "json_syntax",
-            "hint": "Use a JSON serializer; escape backslashes as double backslashes."}) from None
+            "reason": "invalid_control_character" if control else
+                      "invalid_escape" if exc.msg.startswith(("Invalid \\escape", "Invalid \\u")) else "json_syntax",
+            "hint": "Serialize strings with json.dumps; do not insert literal control characters." if control else
+                    "Use a JSON serializer; escape backslashes as double backslashes."}) from None
 
 
 def digest(value):
@@ -847,6 +850,19 @@ def main(argv=None):
         return 0
     except Exception as exc:
         code = fixed_code(str(exc)) if isinstance(exc, MailError) else 'mail_runtime_failed'
+        # A rejected input is not a failed runtime or delivery. The summarizer
+        # may correct syntax for an existing pending batch; durable pending-batch
+        # observation still detects abandonment. Never suppress conflicts,
+        # storage failures or validation against missing/completed identities.
+        if (args.command == 'complete' and isinstance(exc, MailError)
+                and code in ('summary_json_invalid', 'summary_encoding_invalid')
+                and store is not None and store.db.execute(
+                    'SELECT 1 FROM batches WHERE id=? AND result IS NULL', (args.batch,)).fetchone()):
+            out = {"status": "error", "error": code, "retryable": True,
+                   "batch_retained": True, "next_action": "correct_result_only",
+                   "validation": exc.diagnostic}
+            print(canonical(out))
+            return 1
         alert = (exc.error_outbox if isinstance(exc, MailError) else None) or record_error(args.state_dir, 'mail-monitor', code)
         dispatched = {'status': 'retained'}
         if args.command == 'tick' and args.effects and ledger and time.monotonic() - runtime_started < 22:
