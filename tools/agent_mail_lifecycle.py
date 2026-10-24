@@ -139,13 +139,23 @@ class Ledger:
                 '\nПовторений: ' + str(row['occurrences']) +
                 '\nОшибка сохранена; данные и cursor не сбрасываются.\nMAIL-ERROR-' + row['id'])
         note = self.db.execute('SELECT decision FROM watchdog_notes WHERE error_id=?', (row['id'],)).fetchone()
-        if note and note[0].startswith('analysis_'):
-            text += '\nWatchdog: платный разбор в отдельном durable slot; максимум один на инцидент, без автоматического повтора. Результат придёт отдельно. Инцидент не устранён.'
-        elif note:
-            reason = ('суточный бюджет исчерпан' if note[0] == 'daily_budget_block' else
-                      'точный hard cap input+output+reasoning недоступен')
-            text += ('\nWatchdog: инцидент не устранён; только наблюдение. Авторазбор заблокирован: ' + reason +
-                     '. LLM вызовов: 0. Нужна проверка MAIN; автоматического повтора разбора нет.')
+        if note:
+            # Explicit states: readiness is not admission, and admission is not
+            # provider success. Never promise a result for a blocked/unknown enum.
+            messages = {
+                'analysis_ready': 'Разбор ещё не принят; запуск и результат не гарантированы.',
+                'analysis_admitted': 'Durable slot принят; исход разбора будет опубликован отдельно при доступной доставке. Успех модели не подтверждён.',
+                'analysis_ok': 'Разбор завершён; результат сохранён для отдельной доставки.',
+                'analysis_error': 'Разбор завершился ошибкой; исход сохранён для отдельной доставки.',
+                'analysis_timeout': 'Время разбора истекло; автоматического повтора нет.',
+                'analysis_unknown': 'Исход разбора неизвестен; admission сохранён, автоматического повтора нет.',
+                'analysis_daily_block': 'Разбор не принят: суточный лимит admissions исчерпан. Нового вызова нет.',
+                'daily_budget_block': 'Разбор заблокирован: суточный бюджет исчерпан. LLM вызовов: 0.',
+                'hard_cap_unavailable': 'Разбор заблокирован: точный hard cap input+output+reasoning недоступен. LLM вызовов: 0.',
+            }
+            text += ('\nWatchdog: инцидент не устранён; recovery=report_only. ' +
+                     messages.get(note[0], 'Статус разбора не подтверждён; нужна проверка MAIN.') +
+                     ' Автоматической починки и повторного разбора нет.')
         # Atomic claim excludes simultaneous router/worker dispatchers.
         with self.db:
             changed = self.db.execute("UPDATE errors SET status='inflight',attempts=attempts+1 WHERE id=? AND status='pending'",

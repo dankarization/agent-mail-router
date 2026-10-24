@@ -6,7 +6,17 @@ It never changes mail, cursor, summaries, receipts or scheduler definitions.
 A successful initial snapshot baselines historical error counters without replay.
 New candidates must persist 300 seconds; recurrence needs 900 seconds of observed
 health. Source uncertainty breaks recovery; poll success cannot heal content faults.
-Quiet-hour pending Telegram notifications are expected, not incidents.
+Pending delivery is not itself a failed send. The observer durably tracks a
+bounded metadata-only clock per eligible pending effect in `wd_meta`. One full
+mail-service interval (900 seconds in the configured deployment) must be observed
+before it becomes overdue; the existing 300-second stability gate then applies.
+A pending notify is eligible only in daytime and after its own pending contexts
+are serviced. Quiet hours, disappeared/ineligible effects, invalid snapshots,
+backward clocks and observation gaps longer than one service interval reset this
+clock. No mail schema, cursor or delivery receipt is changed. Held unknown,
+inflight and rejected delivery outcomes remain immediate failure signals and are
+never released by this grace period. This is a service-lag signal, not proof of
+a transport failure or a guarantee that arbitrary backlog fits one tick.
 
 ## Explicit paid-analysis policy
 
@@ -73,8 +83,13 @@ installed native runtime are reused; no Gateway config is written or restarted.
 ## Completion and notification
 
 New error alerts keep the existing lifecycle error slot, quiet hours and held
-unknown/inflight semantics. Paid-policy alerts say analysis is separate, without
-claiming zero model calls or a hard-cap block. Analyzer errors are stored only in
+unknown/inflight semantics. Admission is resolved before the check-analyze error alert is projected and sent,
+then the admitted consumer runs. A crash after claim still spends that slot.
+Exact enums distinguish ready (not admitted, no promised result), admitted (not
+proof of a provider call/success), daily-blocked (no new admission), and terminal
+ok/error/timeout/unknown outcomes. Unknown enums promise nothing. Only pending
+error notes advance; sent/held history, receipts and attempts are never rewritten.
+A plain check can still report readiness without starting or promising analysis. Analyzer errors are stored only in
 wd_analysis and cannot feed observation recursively.
 
 Completed analysis is atomically claimed for one `chat.inject` into the existing

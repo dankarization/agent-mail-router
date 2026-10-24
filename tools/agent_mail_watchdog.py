@@ -67,7 +67,10 @@ def scheduler(db, job, store, now):
             'scheduler_schedule_failed' if row['scheduleErrorCount'] else
             'scheduler_execution_failed' if failure else
             'scheduler_overdue' if now - max(run, evaluation) > max(3600, interval * 3) else '')
-    return {'code': code, 'event': digest([run, evaluation, errors, code]), 'success': success}
+    if interval <= 0:
+        raise ValueError('scheduler_interval_invalid')
+    return {'code': code, 'event': digest([run, evaluation, errors, code]),
+            'success': success, 'interval': interval}
 
 
 def collect(state, scheduler_path, job, store, now):
@@ -78,6 +81,7 @@ def collect(state, scheduler_path, job, store, now):
             row = scheduler(db, job, store, now)
             out['lanes']['scheduler'] = {'code': row['code'], 'event': row['event']}
             out['success'] = row['success']
+            out['service_interval'] = row['interval']
         with closing(readonly(state / 'lifecycle.sqlite3')) as db:
             out['errors'] = limited(db, "SELECT id,component,occurrences,last,status FROM errors WHERE code!='watchdog_unresolved' ORDER BY id")
             if any(r['component'] not in COMPONENTS or not isinstance(r['id'], str)
@@ -87,10 +91,16 @@ def collect(state, scheduler_path, job, store, now):
                 raise ValueError('error_metadata_invalid')
             seen = limited(db, "SELECT key,status FROM seen WHERE status IN ('pending','unknown','inflight','error') ORDER BY key")
         with closing(readonly(state / 'mail.sqlite3')) as db:
-            effects = limited(db, "SELECT id,kind,status FROM effects WHERE status NOT IN ('sent','unavailable') ORDER BY id")
+            effects = limited(db, "SELECT id,summary_id,kind,status FROM effects WHERE status NOT IN ('sent','unavailable') ORDER BY id")
             batches = limited(db, 'SELECT id FROM batches WHERE result IS NULL ORDER BY id')
         daytime = datetime.fromtimestamp(now, TZ).hour >= 10
-        effects = [r for r in effects if r['status'] != 'pending' or r['kind'] != 'notify' or daytime]
+        contexts = {r['summary_id'] for r in effects if r['kind'] == 'context' and r['status'] == 'pending'}
+        # Pending is work, not a failed send. Age notify only while transport is
+        # eligible and its own contexts have been serviced (held ACKs stay held).
+        out['delivery_pending'] = [{'id': r['id'], 'kind': r['kind']} for r in effects
+                                   if r['status'] == 'pending' and
+                                   (r['kind'] == 'context' or (daytime and r['summary_id'] not in contexts))]
+        effects = [{k: r[k] for k in ('id', 'kind', 'status')} for r in effects if r['status'] != 'pending']
         for lane, rows in (('mail-delivery', effects), ('mail-seen', seen)):
             out['lanes'][lane] = {'code': lane + '_held' if rows else '', 'event': digest(rows)}
         out['lanes']['mail-monitor'] = {'code': 'summary_pending' if batches else '', 'event': digest(batches)}
@@ -142,6 +152,25 @@ class Watchdog:
             self.db.execute("INSERT INTO wd_meta VALUES ('analysis_snapshot',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (encoded(snapshot),))
             first = not self.db.execute("SELECT 1 FROM wd_meta WHERE key='baseline'").fetchone()
             signals = dict(snapshot['lanes'])
+            pending = {}
+            if snapshot['valid']:
+                previous = self.db.execute("SELECT value FROM wd_meta WHERE key='delivery_pending_v1'").fetchone()
+                previous = json.loads(previous[0]) if previous else {}
+                interval = snapshot.get('service_interval', 900)
+                overdue = []
+                for item in snapshot.get('delivery_pending', []):
+                    old = previous.get(item['id'], {})
+                    # A gap or ineligible observation cannot prove service time.
+                    since = old.get('since', now) if 0 <= now - old.get('last', now) <= interval else now
+                    pending[item['id']] = {'since': since, 'last': now}
+                    if now - since >= interval:
+                        overdue.append(item)
+                if overdue:
+                    lane = signals.get('mail-delivery', {})
+                    signals['mail-delivery'] = {'code': lane.get('code') or 'mail-delivery_overdue',
+                                               'event': digest([lane.get('event'), overdue])}
+            self.db.execute("INSERT INTO wd_meta VALUES ('delivery_pending_v1',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                            (encoded(pending),))
             for error in snapshot['errors']:
                 old = self.db.execute('SELECT count FROM wd_errors WHERE id=?', (error['id'],)).fetchone()
                 changed = not old or error['occurrences'] > old[0]
@@ -250,6 +279,9 @@ class Watchdog:
     def analyze_one(self, consumer, now):
         # Crash after admission is conservatively spent, never reclaimed.
         row = self.claim_analysis(now)
+        return self.analyze_claimed(consumer, row)
+
+    def analyze_claimed(self, consumer, row):
         if not row:
             return None
         try:
@@ -266,20 +298,24 @@ class Watchdog:
         return row['id']
 
     def publish(self, ledger):
-        for incident in self.db.execute("SELECT alert,decision FROM wd_incidents WHERE decision LIKE 'analysis_%' AND alert IS NOT NULL"):
+        for row in self.db.execute('SELECT * FROM wd_incidents WHERE decision IS NOT NULL AND alert IS NULL ORDER BY opened,id').fetchall():
+            self.publish_incident(ledger, row)
+        for incident in self.db.execute("SELECT i.alert,i.decision,a.status FROM wd_incidents i LEFT JOIN wd_analysis a ON a.incident=i.id WHERE i.decision LIKE 'analysis_%' AND i.alert IS NOT NULL"):
+            decision = 'analysis_' + incident['status'] if incident['status'] in ('ok', 'error', 'timeout', 'unknown') else incident['decision']
             with ledger.db:
                 ledger.db.execute("UPDATE watchdog_notes SET decision=? WHERE error_id=? AND EXISTS(SELECT 1 FROM errors WHERE id=? AND status='pending')",
-                                  (incident['decision'], incident['alert'], incident['alert']))
-        for row in self.db.execute('SELECT * FROM wd_incidents WHERE decision IS NOT NULL AND alert IS NULL ORDER BY opened,id').fetchall():
-            prior = self.db.execute('SELECT 1 FROM wd_incidents WHERE origin=? AND id!=? AND alert IS NOT NULL',
-                                    (row['origin'], row['id'])).fetchone() if row['origin'] else None
-            eid = row['origin'] if row['origin'] and not prior else digest(['watchdog', row['id']])
-            with ledger.db:
-                ledger.db.execute('''INSERT OR IGNORE INTO errors
-                    (id,component,code,scope,first,last,occurrences,status)
-                    VALUES (?,'mail-service','watchdog_unresolved','',?,?,1,'pending')''', (eid, row['opened'], row['last']))
-                ledger.db.execute('INSERT OR IGNORE INTO watchdog_notes VALUES (?,?)', (eid, row['decision']))
-            self.db.execute('UPDATE wd_incidents SET alert=? WHERE id=? AND alert IS NULL', (eid, row['id']))
+                                  (decision, incident['alert'], incident['alert']))
+
+    def publish_incident(self, ledger, row):
+        prior = self.db.execute('SELECT 1 FROM wd_incidents WHERE origin=? AND id!=? AND alert IS NOT NULL',
+                                (row['origin'], row['id'])).fetchone() if row['origin'] else None
+        eid = row['origin'] if row['origin'] and not prior else digest(['watchdog', row['id']])
+        with ledger.db:
+            ledger.db.execute('''INSERT OR IGNORE INTO errors
+                (id,component,code,scope,first,last,occurrences,status)
+                VALUES (?,'mail-service','watchdog_unresolved','',?,?,1,'pending')''', (eid, row['opened'], row['last']))
+            ledger.db.execute('INSERT OR IGNORE INTO watchdog_notes VALUES (?,?)', (eid, row['decision']))
+        self.db.execute('UPDATE wd_incidents SET alert=? WHERE id=? AND alert IS NULL', (eid, row['id']))
 
     def status(self):
         analyses = [dict(r) for r in self.db.execute('SELECT * FROM wd_analysis ORDER BY started DESC LIMIT 100')]
@@ -326,13 +362,17 @@ def main(argv=None):
                 consumer = Consumer(args.analyzer_config, args.state_dir)
                 if args.command == 'check-analyze':
                     watcher.observe(collect(args.state_dir, args.scheduler_db, args.job_id, args.store_key, time.time()), time.time())
-                    with closing(Ledger(args.state_dir)) as ledger:
-                        watcher.publish(ledger)
-                        if args.dispatch:
-                            from agent_mail_router import Telegram
-                            ledger.dispatch_error(Telegram())
                 watcher.expire_analysis(time.time())
-                watcher.analyze_one(consumer, time.time())
+                # Resolve admission before alert projection, but alert before the
+                # slow consumer. A crash keeps the unique admission spent.
+                claimed = watcher.claim_analysis(time.time())
+                with closing(Ledger(args.state_dir)) as ledger:
+                    watcher.publish(ledger)
+                    if args.command == 'check-analyze' and args.dispatch:
+                        from agent_mail_router import Telegram
+                        ledger.dispatch_error(Telegram())
+                    watcher.analyze_claimed(consumer, claimed)
+                    watcher.publish(ledger)  # Only pending notes may advance.
                 delivery = deliver(watcher, consumer, args.dispatch)
             elif args.command == 'check':
                 watcher.observe(collect(args.state_dir, args.scheduler_db, args.job_id, args.store_key, time.time()), time.time())

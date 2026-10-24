@@ -119,9 +119,20 @@ def run_json(argv, timeout=6):
 
 
 class Gateway:
+    def __init__(self, deadline=None):
+        self.deadline = deadline
+
     def call(self, method, params):
+        timeout = 10
+        if self.deadline is not None:
+            remaining = self.deadline - time.monotonic()
+            # Validation must leave time for delivery; history is read-only.
+            timeout = min(timeout, remaining / 2 if method == "sessions.list" else remaining)
+            if timeout < 1:
+                raise MailError("delivery_budget_exhausted")
+        rpc_ms = max(1, min(7000, int((timeout - 0.5) * 1000)))
         return run_json([CLI, "gateway", "call", method, "--params", canonical(params),
-                         "--timeout", "7000", "--json"], timeout=10)
+                         "--timeout", str(rpc_ms), "--json"], timeout=timeout)
 
     def validate(self, route, target):
         result = self.call("sessions.list", {"search": target, "limit": 10})
@@ -579,10 +590,10 @@ class Store:
                 self.db.execute("UPDATE effects SET status='unavailable',error='route_session_unavailable' WHERE id=? AND status='pending'", (row["id"],))
         return {"status": "rerouted" if redirect else "unavailable", "kind": row["kind"]}
 
-    def dispatch_one(self, gateway, telegram, clock=utcnow):
-        # Contexts first: discover an unavailable child before any Telegram send.
-        # Each step still uses at most one validation plus one delivery RPC.
-        row = self.db.execute("SELECT * FROM effects WHERE status='pending' AND (kind='context' OR ?=1) ORDER BY CASE kind WHEN 'context' THEN 0 ELSE 1 END,rowid LIMIT 1",
+    def dispatch_one(self, gateway, telegram, clock=utcnow, deadline=None):
+        # FIFO summaries, contexts first WITHIN each summary. New contexts cannot
+        # starve an older ready notification. Held effects are never retried.
+        row = self.db.execute("SELECT e.* FROM effects e JOIN summaries s ON s.id=e.summary_id WHERE e.status='pending' AND (e.kind='context' OR ?=1) ORDER BY s.rowid,CASE e.kind WHEN 'context' THEN 0 ELSE 1 END,e.rowid LIMIT 1",
                               (int(day(clock())),)).fetchone()
         if not row:
             uncertain = self.db.execute("SELECT * FROM effects WHERE status='unknown' AND kind='context' ORDER BY rowid LIMIT 1").fetchone()
@@ -593,6 +604,8 @@ class Store:
                         self.db.execute("UPDATE effects SET status='sent',receipt=?,error=NULL WHERE id=?", (receipt, uncertain["id"]))
                     return {"status": "reconciled", "kind": "context"}
             return {"status": "quiet"}
+        if deadline is not None and deadline - time.monotonic() < 2:
+            return {"status": "deferred", "kind": row["kind"]}
         summary = json.loads(self.db.execute("SELECT payload FROM summaries WHERE id=?", (row["summary_id"],)).fetchone()[0])
         route = summary["route_snapshot"]
         fallback = self.db.execute("SELECT * FROM delivery_fallbacks WHERE summary_id=?", (row["summary_id"],)).fetchone()
@@ -609,6 +622,11 @@ class Store:
             route = json.loads(fallback["route_json"])
         if row["kind"] == "notify" and not day(clock()):
             return {"status": "deferred"}
+        # Pre-intent budget exhaustion is proven no-send, not an unknown ACK.
+        # Telegram's existing 3s transport bound must fit; contexts use Gateway's
+        # remaining deadline. The outer 27s alarm is the final fail-closed guard.
+        if deadline is not None and deadline - time.monotonic() < (3 if row["kind"] == "notify" else 1):
+            return {"status": "deferred", "kind": row["kind"]}
         with self.db:
             self.db.execute("UPDATE effects SET status='inflight' WHERE id=?", (row["id"],))
         try:
@@ -743,14 +761,19 @@ def main(argv=None):
                 store.reroute()
                 batch = store.batch()
                 effects = []
-                # Admit a step only with its worst-case two CLI calls (20s) left.
-                # Typical empty IMAP + CLI permits several destinations per tick.
-                while args.effects and time.monotonic() - runtime_started < 6 and len(effects) < 10:
+                # Poll may consume 19s. Share the remaining command budget with
+                # transport instead of imposing a 6s admission cutoff. Leave 2s
+                # for durable result/status publication before the 27s alarm.
+                delivery_deadline = runtime_started + 25
+                while args.effects and time.monotonic() < delivery_deadline - 1 and len(effects) < 10:
                     try:
-                        effect = store.dispatch_one(Gateway(), Telegram())
+                        effect = store.dispatch_one(Gateway(delivery_deadline), Telegram(), deadline=delivery_deadline)
                     except MailError as exc:
                         if str(exc) == "runtime_deadline":
                             raise
+                        if str(exc) == "delivery_budget_exhausted":
+                            effects.append({"status": "deferred"})
+                            break
                         # Delivery has its own durable state. Never discard a
                         # newly admitted batch/cursor from the public response.
                         code = fixed_code(str(exc))

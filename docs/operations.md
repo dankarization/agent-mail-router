@@ -68,8 +68,18 @@ reported in `dispatch`, with top-level `status=degraded` (exit 0). The admitted
 `fire`, `batch` and authoritative `state.cursor` are still returned; callers must
 process them even when delivery is degraded. This is not a successful-delivery
 claim. Polling, storage, deadline and unexpected runtime failures remain errors.
-Gateway calls allow 7 seconds plus CLI overhead (10-second process cap); tick
-admits a two-RPC step only while its 20-second worst-case fits the command deadline. `dispatch` services one routing effect without IMAP or Seen.
+Gateway calls retain a 7-second RPC ceiling and 10-second process ceiling.
+After polling, tick shares its remaining budget with routing delivery until
+second 25, leaving two seconds before the unchanged 27-second alarm. Validation
+gets at most half the remaining budget so the delivery call has time left;
+process/RPC timeouts are shortened accordingly. Budget exhaustion before intent
+leaves pending, not unknown; uncertain post-intent results remain held. Telegram
+still requires its existing three-second transport budget before intent. At most
+ten routing steps run per tick. A slow successful poll or first context no longer
+silently excludes all delivery just because elapsed time exceeds six seconds.
+FIFO summary order prevents new contexts from starving an older notify, while
+contexts within each summary remain first. Bounded time/call counts are not a
+liveness guarantee under persistent poll/transport failures or saturated backlog. `dispatch` services one routing effect without IMAP or Seen.
 `errors-dispatch` services only the independent mail error outbox.
 
 ## Read-only state inspection

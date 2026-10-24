@@ -30,7 +30,7 @@ class WatchdogTests(unittest.TestCase):
             db.execute('INSERT INTO cron_jobs VALUES (?,?,?,?,?)', ('job', 'store', 1,
                        json.dumps({'schedule': {'everyMs': 900000}, 'payload': 'PRIVATE_BODY'}), '{}'))
         with sqlite3.connect(self.state / 'mail.sqlite3') as db:
-            db.execute('CREATE TABLE effects(id TEXT,kind TEXT,status TEXT,target TEXT,receipt TEXT)')
+            db.execute("CREATE TABLE effects(id TEXT,kind TEXT,status TEXT,target TEXT,receipt TEXT,summary_id TEXT DEFAULT 'summary')")
             db.execute('CREATE TABLE batches(id TEXT,result TEXT)')
             db.execute('CREATE TABLE mail(payload TEXT)')
             db.execute("INSERT INTO mail VALUES ('PRIVATE_MAIL')")
@@ -198,7 +198,7 @@ class WatchdogTests(unittest.TestCase):
 
     def test_unknown_delivery_held_and_metadata_unchanged(self):
         with sqlite3.connect(self.state/'mail.sqlite3') as db:
-            db.execute("INSERT INTO effects VALUES ('effect','notify','unknown','PRIVATE_TARGET','PRIVATE_RECEIPT')")
+            db.execute("INSERT INTO effects(id,kind,status,target,receipt) VALUES ('effect','notify','unknown','PRIVATE_TARGET','PRIVATE_RECEIPT')")
             before=list(db.execute('SELECT * FROM effects'))
         self.baseline()
         observed=self.collect()
@@ -273,7 +273,7 @@ class WatchdogTests(unittest.TestCase):
 
     def test_bounded_rows_fail_closed(self):
         with sqlite3.connect(self.state/'mail.sqlite3') as db:
-            db.executemany("INSERT INTO effects VALUES (?,'context','unknown','SECRET','SECRET')",[(str(i),) for i in range(w.MAX_ROWS+1)])
+            db.executemany("INSERT INTO effects(id,kind,status,target,receipt) VALUES (?,'context','unknown','SECRET','SECRET')",[(str(i),) for i in range(w.MAX_ROWS+1)])
         self.assertFalse(self.collect()['valid'])
 
     def test_pending_summary_detected_without_payload(self):
@@ -283,7 +283,7 @@ class WatchdogTests(unittest.TestCase):
 
     def test_night_pending_notify_is_normal(self):
         with sqlite3.connect(self.state/'mail.sqlite3') as db:
-            db.execute("INSERT INTO effects VALUES ('effect','notify','pending','PRIVATE','PRIVATE')")
+            db.execute("INSERT INTO effects(id,kind,status,target,receipt) VALUES ('effect','notify','pending','PRIVATE','PRIVATE')")
         self.assertEqual(self.collect(NIGHT.timestamp())['lanes']['mail-delivery']['code'],'')
 
     def test_scheduler_exact_store_identity(self):
