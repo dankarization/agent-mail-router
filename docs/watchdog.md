@@ -32,11 +32,14 @@ money. `llm_tokens=null` means aggregate actual consumption is unknown. Per-run
 reported usage is retained when supplied. **There is no exact total token cap.**
 
 The explicitly selected model is openai/gpt-6.1-sol with thinking high and a
-pinned operator-supplied OpenAI OAuth profile. No profile or model fallback is
-configured. The installed `openclaw agent exec` runs one isolated headless turn:
+preferred operator-supplied OpenAI OAuth profile. An optional exact secondary
+OpenAI profile may be selected by native models-status health before dispatch,
+only if the primary is unavailable; the selected profile is then pinned for the
+one turn. No post-dispatch profile failover or model fallback is configured. The installed `openclaw agent exec` runs one isolated headless turn:
 no inherited model fallback chain, empty workspace, skipBootstrap, 16384 context
 window, deny-all tools/native delegation, read-only native sandbox, no approvals,
-60-second runtime deadline and 70-second process-tree deadline. The caller's
+60-second runtime deadline and 70-second inference-process deadline. Optional native auth preflight has a
+separate 15-second deadline and never invokes a model. The caller's
 100-second alarm also covers metadata observation and completion publication.
 Prompt input is at most 4096 UTF-8 bytes of incident identity/lane/timing/counters;
 mail bodies, addresses, subjects, raw errors and credentials are not included.
@@ -44,7 +47,8 @@ There are zero analyzer tools (stricter than the earlier four-read-only ceiling)
 Output is bounded at 65536 bytes and persisted text at 2400 characters. These
 bounds are not a provider billing guarantee or a total-token hard cap.
 
-The private analyzer config contains only `profile` and `openclaw_config` (the
+The private analyzer config contains `profile`, optional `fallback_profile`, and
+`openclaw_config` (the
 read-only credential-routing source). It cannot supply a command, alternate
 model, fallback, prompt or notification destination. Existing dependencies and
 installed native runtime are reused; no Gateway config is written or restarted.

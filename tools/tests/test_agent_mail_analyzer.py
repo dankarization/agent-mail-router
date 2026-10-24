@@ -198,3 +198,13 @@ class AnalyzerTests(unittest.TestCase):
         self.enable();self.admit()
         self.w.observe(self.snapshot(),self.now+400)
         self.assertIsNone(self.w.claim_analysis(self.now+401))
+
+    def test_native_health_fallback_before_dispatch_only(self):
+        primary='openai:primary@example.invalid';fallback='openai:secondary@example.invalid'
+        health={'auth':{'unusableProfiles':[{'profileId':primary,'kind':'cooldown'}],
+                        'oauth':{'profiles':[{'profileId':primary,'status':'ok'}, {'profileId':fallback,'status':'expiring'}]}}}
+        self.assertEqual(a.choose_profile(primary,fallback,health),fallback)
+        health['auth']['unusableProfiles']=[]
+        self.assertEqual(a.choose_profile(primary,fallback,health),primary)
+        health['auth']['unusableProfiles']=[{'profileId':primary},{'profileId':fallback}]
+        with self.assertRaises(ValueError):a.choose_profile(primary,fallback,health)

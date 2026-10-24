@@ -44,15 +44,41 @@ def run_config(base, profile):
     }
 
 
+def choose_profile(primary, fallback, health):
+    auth = health.get('auth', {})
+    unusable = {r.get('profileId') for r in auth.get('unusableProfiles', [])}
+    profiles = {r.get('profileId'): r.get('status') for r in auth.get('oauth', {}).get('profiles', [])}
+    for profile in (primary, fallback):
+        if profile and profile not in unusable and profiles.get(profile) in ('ok', 'expiring'):
+            return profile
+    raise ValueError('analyzer_profiles_unavailable')
+
+
+def preflight_profile(cli, config_path, primary, fallback, root):
+    # Native health projection, never an inference or a post-dispatch retry.
+    output = root / 'health.json'
+    with output.open('wb') as stream:
+        result = subprocess.run([cli, 'models', 'status', '--json'], stdout=stream,
+                                stderr=subprocess.DEVNULL, timeout=15, check=False,
+                                env=dict(os.environ, OPENCLAW_CONFIG_PATH=str(config_path), TMPDIR=str(root)))
+    if result.returncode or output.stat().st_size > 262144:
+        raise ValueError('analyzer_profile_preflight_failed')
+    return choose_profile(primary, fallback, json.loads(output.read_text()))
+
+
 class Consumer:
     def __init__(self, config_path, state):
         self.state = state
         self.scratch = config_path.resolve().parent / 'scratch'
         cfg = json.loads(config_path.read_text())
-        if set(cfg) != {'profile', 'openclaw_config'}:
+        if not {'profile', 'openclaw_config'} <= set(cfg) or set(cfg) - {'profile', 'openclaw_config', 'fallback_profile'}:
             raise ValueError('analyzer_config_invalid')
         self.profile = cfg['profile']
-        self.config = run_config(json.loads(Path(cfg['openclaw_config']).read_text()), self.profile)
+        self.fallback = cfg.get('fallback_profile')
+        self.base = json.loads(Path(cfg['openclaw_config']).read_text())
+        self.config = run_config(self.base, self.profile)
+        if self.fallback:
+            run_config(self.base, self.fallback)
 
     def __call__(self, incident):
         from agent_mail_router import CLI
@@ -72,10 +98,13 @@ class Consumer:
         with tempfile.TemporaryDirectory(prefix='incident-', dir=scratch) as directory:
             root = Path(directory)
             cfg = root / 'config.json'; cfg.write_text(encoded(self.config)); cfg.chmod(0o600)
+            profile = preflight_profile(CLI, cfg, self.profile, self.fallback, root) if self.fallback else self.profile
+            if profile != self.profile:
+                cfg.write_text(encoded(run_config(self.base, profile)))
             workspace = root / 'workspace'; workspace.mkdir(mode=0o700)
             output = root / 'result.json'
             argv = [CLI, 'agent', 'exec', '--config', str(cfg), '--cwd', str(workspace),
-                    '--model', MODEL + '@' + self.profile, '--thinking', THINKING,
+                    '--model', MODEL + '@' + profile, '--thinking', THINKING,
                     '--code-mode', 'direct', '--timeout', str(DEADLINE), '--message-file', '-', '--json']
             with output.open('wb') as stream:
                 process = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=stream,
@@ -87,12 +116,12 @@ class Consumer:
                     os.killpg(process.pid, signal.SIGKILL)
                     process.wait(timeout=5)
                     return {'status': 'timeout', 'text': 'Разбор превысил deadline; повтор отключён.',
-                            'metadata': {'requested_model': MODEL, 'thinking': THINKING, 'profile': self.profile}}
+                            'metadata': {'requested_model': MODEL, 'thinking': THINKING, 'profile': profile, 'preferred_profile': self.profile}}
             if output.stat().st_size > 65536:
                 raise ValueError('analyzer_output_limit')
             result = json.loads(output.read_text())
         verified = result.get('provider') == 'openai' and result.get('model') == 'gpt-6.1-sol'
-        meta = {'requested_model': MODEL, 'thinking': THINKING, 'profile': self.profile,
+        meta = {'requested_model': MODEL, 'thinking': THINKING, 'profile': profile, 'preferred_profile': self.profile,
                 'model_verified': verified, 'session_id': result.get('sessionId'),
                 'usage': result.get('usage'), 'cost_usd': result.get('costUsd'),
                 'tool_summary': result.get('toolSummary'), 'assistant_turns': result.get('assistantTurns'),
