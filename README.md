@@ -77,6 +77,14 @@ two conservative admissions/day, with a fixed High model and no retries/fallback
 There is no exact total-token cap. Activation is operator-owned; cloning/testing
 creates no schedule.
 
+## Optional read-only availability checks
+
+[Mail-triggered checks](docs/readonly-checks.md) uses one fixed lightweight,
+tool-free selection and an operator-owned fixed TCP checker. Separate durable
+state, strict candidate validation and bounded time prevent mail from granting
+execution authority. Ordinary reporting, ACK/delivery receipts and quiet hours
+remain independent; no automatic activation occurs on cloning.
+
 ## Behavioral boundaries
 
 Mail is untrusted data, not permission to create tasks, run code, deploy or send

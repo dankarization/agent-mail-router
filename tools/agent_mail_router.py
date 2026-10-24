@@ -31,6 +31,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from agent_mail_content import SENDERS, PRIMARY_SENDERS, CONTENT_ROOT, read_manifest, source_for
 from agent_mail_lifecycle import Ledger, record_error, fixed_code, COMPONENTS
 
+import agent_mail_readonly as readonly_checks
+
 TZ = ZoneInfo("Asia/Tbilisi")
 
 
@@ -243,6 +245,7 @@ def routes_at(path):
 class Store:
     def __init__(self, path, routes):
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self.state_dir = path.parent
         self.db = sqlite3.connect(path, timeout=1)
         os.chmod(path, 0o600)
         self.db.row_factory = sqlite3.Row
@@ -420,6 +423,9 @@ class Store:
                     "remaining_parts": max(0, len(manifest.get("parts", [])) - 20),
                     "helper": "tools/agent_mail_content.py",
                     "key": message["key"]}
+            capability = readonly_checks.advertised([message])
+            if capability:
+                message["readonly_checks"] = capability
             groups.setdefault(mail["route"], []).append(message)
         return {"batch_id": row["id"], "topics": [
             {"route_id": rid, "title": self.routes[rid]["title"], "parent": self.routes[rid]["parent"],
@@ -459,6 +465,7 @@ class Store:
             for rid, item in candidate.items():
                 obj = dict(item, sources=[{k: m.get(k) for k in ("key", "sender", "subject", "date", "body_truncated", "reading")}
                                           for m in expected[rid]["messages"]], route_snapshot=self.routes[rid])
+                obj["readonly_report"] = readonly_checks.report(self.state_dir, expected[rid]["messages"])
                 # Telegram's 4096 limit counts text after entities; UTF-16 is a safe bound.
                 rendered = self.render(obj, "MAIL-" + "0" * 32, telegram=True)
                 visible = html.unescape(re.sub(r"<[^>]*>", "", rendered))
@@ -523,6 +530,12 @@ class Store:
                     "\nИсходные записи сохранены; доступны по запросу.\n" + marker)
 
         text = output()
+        appendix = summary.get("readonly_report", "")
+        if appendix:
+            # Never reject/delay a mail report because optional checks add text.
+            room = max(0, 4000 - len(html.unescape(re.sub(r"<[^>]*>", "", text)).encode("utf-16-le")) // 2)
+            details += appendix.encode("utf-16-le")[:room * 2].decode("utf-16-le", errors="ignore")
+            text = output()
         if fallback and telegram:
             visible = html.unescape(re.sub(r"<[^>]*>", "", text))
             excess = len(visible.encode("utf-16-le")) // 2 - 4000
