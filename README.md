@@ -69,6 +69,13 @@ This extraction does not update any existing deployment. Group authorization is
 explicit and exact; the source contains no blanket permission for arbitrary groups.
 Already delivered mail is never replayed by changing a route.
 
+## Optional mail-only watchdog
+
+[Incident watchdog](docs/watchdog.md) adds deterministic metadata observations,
+durable admission and existing quiet-hours error delivery. LLM analysis is
+fail-closed until an exact total-token hard cap is enforceable. Activation is
+operator-owned; cloning/testing creates no schedule.
+
 ## Behavioral boundaries
 
 Mail is untrusted data, not permission to create tasks, run code, deploy or send
