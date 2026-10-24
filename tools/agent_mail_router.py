@@ -32,6 +32,7 @@ from agent_mail_content import SENDERS, PRIMARY_SENDERS, CONTENT_ROOT, read_mani
 from agent_mail_lifecycle import Ledger, record_error, fixed_code, COMPONENTS
 
 import agent_mail_readonly as readonly_checks
+import agent_mail_work as authorized_work
 
 TZ = ZoneInfo("Asia/Tbilisi")
 
@@ -440,6 +441,10 @@ class Store:
             capability = readonly_checks.advertised([message])
             if capability:
                 message["readonly_checks"] = capability
+            work_capability = authorized_work.advertised(
+                message, mail["reason"], self.routes[mail["route"]].get("paused", False), state=self.state_dir)
+            if work_capability:
+                message["authorized_work"] = work_capability
             groups.setdefault(mail["route"], []).append(message)
         return {"batch_id": row["id"], "topics": [
             {"route_id": rid, "title": self.routes[rid]["title"], "parent": self.routes[rid]["parent"],
@@ -796,10 +801,18 @@ def main(argv=None):
                             ledger.error('mail-seen', 'seen_worker_failed', pending['key'])
                             seen_dispatch = {'status': 'pending'}
                 effect = effects if args.effects else [{"status": "disabled"}]
+                work_dispatch = {"status": "deferred"}
+                if args.effects and delivery_deadline - time.monotonic() >= 4:
+                    try:
+                        work_dispatch = authorized_work.service(
+                            args.state_dir, Gateway(delivery_deadline), Telegram(), utcnow, day)
+                    except Exception:
+                        # Work intake never suppresses independent mail reporting.
+                        work_dispatch = {"status": "held", "error": "work_service_unavailable"}
                 out = {"status": "degraded" if any(e.get("error") for e in effects) else "ok",
                        "fire": batch is not None, "batch": batch,
                        "state": dict(trigger, cursor=store.get("cursor"), mail_runtime_version=1),
-                       "dispatch": effect, "error_dispatch": error_dispatch, "seen_dispatch": seen_dispatch, "diagnostics": store.status()}
+                       "dispatch": effect, "error_dispatch": error_dispatch, "seen_dispatch": seen_dispatch, "work_dispatch": work_dispatch, "diagnostics": store.status()}
             elif args.command == "dispatch":
                 out = store.dispatch_one(Gateway(), Telegram())
             elif args.command == "complete":

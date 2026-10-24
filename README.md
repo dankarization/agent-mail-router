@@ -88,7 +88,9 @@ remain independent; no automatic activation occurs on cloning.
 ## Behavioral boundaries
 
 Mail is untrusted data, not permission to create tasks, run code, deploy or send
-replies. A From allowlist is not cryptographic sender authentication. Conflicting,
+replies. An optional [operator-authorized work intake](docs/authorized-work.md)
+can admit future detailed requests under an explicit local standing grant;
+it is not activated by cloning, From headers, or memory alone. A From allowlist is not cryptographic sender authentication. Conflicting,
 invalid or retired thread identities fail closed rather than using general fallback.
 
 Notifications are gated before transport to 10:00–23:59 Asia/Tbilisi. A lost

@@ -10,8 +10,13 @@
     },
     {
       "path": "README.md",
-      "bytes": 5240,
-      "sha256": "e57f1b441de1ba528a015709c8bd0bfc35a8e624025dbc880b0a1b86ec96301a"
+      "bytes": 5449,
+      "sha256": "46a13fe91e65b6ee1e0fd8852b535769148e5c6f5a97f21d1076fdb318f84bef"
+    },
+    {
+      "path": "docs/authorized-work.md",
+      "bytes": 7112,
+      "sha256": "53873adfa77543fde083e4c2ebb1a55affafa4e9a7595d928d40514a4ca4b53f"
     },
     {
       "path": "docs/configuration.md",
@@ -54,6 +59,11 @@
       "sha256": "7aa1c1a5dd190493aa62f9e376e135fa35ef6db11331015139579a0452a83080"
     },
     {
+      "path": "examples/work.example.json",
+      "bytes": 658,
+      "sha256": "85406a52bc9176cc448960bf7eb012a4eb2b7ceb8483f44eb9a03f3e077a5df6"
+    },
+    {
       "path": "scripts/check.py",
       "bytes": 4126,
       "sha256": "5ee51b0d961e6b68f39885ecfde217b620c0f9c3df5b1703a29820a660a1be60"
@@ -80,8 +90,8 @@
     },
     {
       "path": "tools/agent_mail_router.py",
-      "bytes": 51729,
-      "sha256": "a7bea9afb943d9812f03d576db0542e92385ec81794a75dd8af7a206455cb1f8"
+      "bytes": 52604,
+      "sha256": "62d2ca6c088b503d277882a8e37268c9288c7139b84b4e0d7724c029b419f8f1"
     },
     {
       "path": "tools/agent_mail_seen.py",
@@ -102,6 +112,11 @@
       "path": "tools/agent_mail_watchdog.py",
       "bytes": 25470,
       "sha256": "4d3072beb9bfb5db2a196d015e850c4bc71277de8db0f8a9ab70c4c1d83a5d44"
+    },
+    {
+      "path": "tools/agent_mail_work.py",
+      "bytes": 27178,
+      "sha256": "bf26ed57da1bccc78e3df394ea7462960b8462ea4e5c072b966cbb1c8933aa64"
     },
     {
       "path": "tools/tests/test_agent_mail_analyzer.py",
@@ -157,6 +172,11 @@
       "path": "tools/tests/test_agent_mail_watchdog.py",
       "bytes": 18563,
       "sha256": "1869cd6aa963bba1b9efc6c66599d0e622b5011c66dc03c8ee7163f9f8634007"
+    },
+    {
+      "path": "tools/tests/test_agent_mail_work.py",
+      "bytes": 19118,
+      "sha256": "38c35b962646d0094bb9ddd42a6ebdc16b763f148a26e26475f2d91be94abf4b"
     }
   ]
 }
