@@ -353,7 +353,7 @@ def service(state, gateway, telegram, clock, allowed, policy_path=None):
             if row["kind"] == "notify" and not allowed(clock()):
                 return {"status": "quiet"}
             w.db.execute("UPDATE work_outbox SET status='inflight' WHERE id=?", (row["id"],))
-        status, receipt = "unknown", None
+        status, receipt, failure = "unknown", None, None
         try:
             if row["kind"] == "owner":
                 gateway.validate({"parent": row["owner"]}, row["owner"])
@@ -375,9 +375,13 @@ def service(state, gateway, telegram, clock, allowed, policy_path=None):
                     status = "unknown"
                 if status == "deferred":
                     status = "pending"  # Existing transport proves no send was attempted.
-        except Exception:
-            pass  # Durable intent survives even on a lost RPC/transport ACK.
+        except Exception as exc:
+            known = {"route_session_unavailable", "route_validation_incomplete", "route_parent_mismatch", "delivery_budget_exhausted"}
+            failure = str(exc) if str(exc) in known else ("owner_ack_unknown" if row["kind"] == "owner" else "notify_ack_unknown")
         with w.db:
+            if failure:
+                w.db.execute("INSERT OR IGNORE INTO work_events VALUES (?,?,?)",
+                             (row["task_id"], "dispatch_failure:" + row["id"], failure))
             w.db.execute("UPDATE work_outbox SET status=?,receipt=? WHERE id=? AND status IN (\'inflight\',\'unknown\')",
                          (status, receipt, row["id"]))
             if row["kind"] == "owner":
@@ -388,8 +392,8 @@ def service(state, gateway, telegram, clock, allowed, policy_path=None):
                 if status != "sent":
                     w.db.execute("INSERT OR IGNORE INTO work_outbox VALUES (?,?,?,?,?,?,NULL)",
                         (digest([row["task_id"], "handoff_blocker"]), row["task_id"], "notify", "handoff_blocker",
-                         encoded({"detail": "Receipt передачи MAIN не подтверждён. Автоповтора нет; требуется сверка существующей задачи."}), "pending"))
-        return {"status": status, "kind": row["kind"], "task_id": row["task_id"], "receipt": receipt}
+                         encoded({"detail": "Работа не подтверждена: " + (failure or "owner_ack_missing") + ". Запрос сохранён; MAIN должен сверить эту задачу, автоповтора нет."}), "pending"))
+        return {"status": status, "kind": row["kind"], "task_id": row["task_id"], "receipt": receipt, "error": failure}
     finally:
         w.close()
 

@@ -360,6 +360,17 @@ class WorkTests(unittest.TestCase):
         self.assertEqual(self.tg.send.call_count, 3)
         self.assertTrue(all(call.args[0]["parent"] == self.owner for call in self.tg.send.call_args_list))
 
+    def test_real_route_failure_keeps_task_and_concrete_blocker_without_start_claim(self):
+        self.offer()
+        self.gw.validate.side_effect = f.m.MailError("route_session_unavailable")
+        out = self.dispatch()
+        self.assertEqual(out["error"], "route_session_unavailable")
+        self.gw.call.assert_not_called()
+        self.dispatch()
+        self.assertIn("route_session_unavailable", self.tg.send.call_args.args[1])
+        self.assertEqual(len(self.task()["tasks"]), 1)
+        self.assertEqual(self.task()["tasks"][0]["status"], "handoff_unknown")
+
     def test_completed_mail_batch_does_not_destroy_durable_work_recovery(self):
         self.store.complete(self.bid, [f.result("general")])
         self.offer()
