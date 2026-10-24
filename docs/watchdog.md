@@ -65,7 +65,10 @@ MAIN mail error session. A positive MAIN message receipt is required before the
 MAIN-owned single-call Telegram adapter may publish the result to that exact
 mail topic. No extra MAIN model turn is started. Both MAIN context and Telegram
 notification have independent durable claim/receipt slots. Pending is eligible;
-inflight/unknown/rejected is held without blind resend. Quiet hours remain
+inflight/unknown/rejected is held without blind resend. For held MAIN slots, a
+matching persisted gateway-injected message may reconcile the positive receipt;
+missing or failed history never permits another injection. Reconciliation does
+not release an uncertain Telegram slot. Quiet hours remain
 10:00–23:59 Asia/Tbilisi, checked again at transport. A lost ACK is not proof of
 delivery; no end-to-end exactly-once claim is made. MAIN receives programming
 escalation as text for a concrete handoff, never a new competing writer.

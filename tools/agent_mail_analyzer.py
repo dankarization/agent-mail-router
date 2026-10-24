@@ -153,6 +153,17 @@ def deliver(watcher, consumer=None, dispatch=False):
                     receipt, status = None, 'unknown'
                 watcher.db.execute('UPDATE wd_analysis SET main_status=?,main_receipt=? WHERE incident=?', (status, receipt, row['incident']))
         current = watcher.db.execute('SELECT * FROM wd_analysis WHERE incident=?', (row['incident'],)).fetchone()
+        if current['main_status'] in ('inflight', 'unknown'):
+            # Only persisted positive evidence resolves an ambiguous MAIN ACK.
+            # Missing or failed history never permits another injection.
+            try:
+                receipt = Gateway().find(MAIL_TOPIC['parent'], marker)
+            except Exception:
+                receipt = None
+            if isinstance(receipt, str) and receipt:
+                watcher.db.execute("UPDATE wd_analysis SET main_status='sent',main_receipt=? WHERE incident=? AND main_status IN ('inflight','unknown')",
+                                   (receipt, row['incident']))
+                current = watcher.db.execute('SELECT * FROM wd_analysis WHERE incident=?', (row['incident'],)).fetchone()
         if dispatch and current['main_status'] == 'sent' and current['notify_status'] == 'pending' and datetime.now(timezone.utc).astimezone(ZoneInfo('Asia/Tbilisi')).hour >= 10:
             changed = watcher.db.execute("UPDATE wd_analysis SET notify_status='inflight' WHERE incident=? AND notify_status='pending'", (row['incident'],)).rowcount
             if changed:

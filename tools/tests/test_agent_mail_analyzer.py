@@ -114,6 +114,7 @@ class AnalyzerTests(unittest.TestCase):
         self.enable();self.admit();self.w.analyze_one(self.success,self.now+400)
         with patch('agent_mail_router.Gateway') as gateway,patch('agent_mail_router.Telegram') as telegram:
             gateway.return_value.inject.side_effect=TimeoutError('SECRET')
+            gateway.return_value.find.return_value=None
             a.deliver(self.w,None,True);a.deliver(self.w,None,True)
             self.assertEqual(gateway.return_value.inject.call_count,1)
             telegram.return_value.send.assert_not_called()
@@ -208,3 +209,48 @@ class AnalyzerTests(unittest.TestCase):
         self.assertEqual(a.choose_profile(primary,fallback,health),primary)
         health['auth']['unusableProfiles']=[{'profileId':primary},{'profileId':fallback}]
         with self.assertRaises(ValueError):a.choose_profile(primary,fallback,health)
+
+    def test_positive_main_receipt_recovers_held_slots_without_inject(self):
+        from test_agent_mail_router import DAY
+        self.enable();self.admit();self.w.analyze_one(self.success,self.now+400)
+        iid=self.w.status()['analysis'][0]['incident']
+        for held in ('inflight','unknown'):
+            with self.subTest(held=held):
+                self.w.db.execute("UPDATE wd_analysis SET main_status=?,main_receipt=NULL,notify_status='pending',notify_receipt=NULL",(held,))
+                with patch('agent_mail_router.Gateway') as gateway,patch('agent_mail_router.Telegram') as telegram,patch.object(a,'datetime') as clock:
+                    clock.now.return_value=DAY
+                    gateway.return_value.find.return_value='PERSISTED-MAIN-RECEIPT'
+                    telegram.return_value.send.return_value={'status':'sent','receipt':'TELEGRAM-RECEIPT'}
+                    a.deliver(self.w,None,True);a.deliver(self.w,None,True)
+                    gateway.return_value.inject.assert_not_called()
+                    gateway.return_value.find.assert_called_once_with(a.MAIL_TOPIC['parent'],'MAIL-ANALYSIS-'+iid)
+                    telegram.return_value.send.assert_called_once()
+                    row=self.w.status()['analysis'][0]
+                    self.assertEqual(row['main_receipt'],'PERSISTED-MAIN-RECEIPT')
+                    self.assertEqual(row['notify_receipt'],'TELEGRAM-RECEIPT')
+                    self.assertEqual(self.w.status()['actual_admissions'],1)
+
+    def test_missing_invalid_or_failed_main_receipt_keeps_unknown_and_never_sends(self):
+        self.enable();self.admit();self.w.analyze_one(self.success,self.now+400)
+        self.w.db.execute("UPDATE wd_analysis SET main_status='unknown'")
+        for receipt in (None,'',{},TimeoutError('PRIVATE')):
+            with self.subTest(receipt=type(receipt).__name__):
+                with patch('agent_mail_router.Gateway') as gateway,patch('agent_mail_router.Telegram') as telegram:
+                    if isinstance(receipt,Exception):gateway.return_value.find.side_effect=receipt
+                    else:gateway.return_value.find.return_value=receipt
+                    a.deliver(self.w,None,True);a.deliver(self.w,None,True)
+                    gateway.return_value.inject.assert_not_called()
+                    telegram.return_value.send.assert_not_called()
+                    row=self.w.status()['analysis'][0]
+                    self.assertEqual(row['main_status'],'unknown')
+                    self.assertIsNone(row['main_receipt'])
+
+    def test_reconciled_main_receipt_does_not_release_unknown_telegram_slot(self):
+        self.enable();self.admit();self.w.analyze_one(self.success,self.now+400)
+        self.w.db.execute("UPDATE wd_analysis SET main_status='unknown',notify_status='unknown'")
+        with patch('agent_mail_router.Gateway') as gateway,patch('agent_mail_router.Telegram') as telegram:
+            gateway.return_value.find.return_value='PERSISTED-MAIN-RECEIPT'
+            a.deliver(self.w,None,True)
+            gateway.return_value.inject.assert_not_called()
+            telegram.return_value.send.assert_not_called()
+            self.assertEqual(self.w.status()['analysis'][0]['notify_status'],'unknown')
