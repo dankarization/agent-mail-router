@@ -1,123 +1,96 @@
 # Mail-only incident watchdog
 
-This optional stdlib helper observes metadata; it does not poll IMAP or change
-mail, summaries, cursor, receipts, delivery effects or scheduler definitions.
-No arbitrary consumer command, LLM SDK, Gateway agent turn, paid fallback or
-agent spawn is implemented. Merely enabling a schedule cannot enable inference.
+The observer reads only the exact configured mail scheduler row and bounded
+metadata projections of mail/lifecycle outboxes, Seen intents and summary batches.
+It never changes mail, cursor, summaries, receipts or scheduler definitions.
+A successful initial snapshot baselines historical error counters without replay.
+New candidates must persist 300 seconds; recurrence needs 900 seconds of observed
+health. Source uncertainty breaks recovery; poll success cannot heal content faults.
+Quiet-hour pending Telegram notifications are expected, not incidents.
 
-## Executable cost boundary
+## Explicit paid-analysis policy
 
-**The installed consumer is fail-closed:** `hard_cap_unavailable`, zero model
-calls/tokens and zero analyzer tool calls, on healthy checks, repeats, recovery,
-incidents, timeouts and budget exhaustion alike. The current agentTurn contract
-has timeout/toolsAllow but no enforceable total input+output+reasoning token cap.
-Prompt limits, reported usage and post-hoc token estimates are not hard caps.
-The 8000/incident, 16000/day, two/day, four read-only tools and 60s limits are
-policy ceilings, **not a claim that a functioning bounded LLM analyzer exists**.
-This version deliberately implements the authorized fail-closed alternative.
+`enable-analysis` activates paid_analysis_v2. Explicit `--incident` IDs migrate
+only open `hard_cap_unavailable` incidents, preserving their entire old rows in
+`wd_policy_audit`; old decisions/reservations in `wd_days` remain unchanged.
+Explicitly named, still-open legacy incidents may be diagnosed during recovery;
+closed and other blocked history is never replayed. Deployment alone does not
+activate this policy or change a schedule.
 
-Admission reserves 8000 policy tokens and one decision slot for each of the
-first two sustained incidents per Asia/Tbilisi calendar day, although actual
-inference usage is zero. Reservation is conservative, never refunded; other
-incidents get terminal `daily_budget_block`. No midnight retry of old blocked
-incidents, no timeout/unknown retry and no fingerprint-based budget bypass.
-`wd_days.tokens` means reserved ceiling, never billed usage. A future enabled
-consumer needs a separate reviewed implementation and proof, not a config switch.
-A plausible direct provider implementation would need exact provider-matched
-input token counting (including hidden framing), a provider-enforced output cap
-including reasoning, a fixed model without fallback, a one-request timeout and
-no agent loop. No such input-counting contract is verified in this deployment;
-there is no working bounded consumer to recommend as already available.
+New sustained incidents become analysis_ready. A separate BEGIN IMMEDIATE
+transaction inserts a unique `wd_analysis` row and marks the incident admitted
+**before** starting the consumer. Maximum one analysis per incident and two
+conservative paid admissions per Asia/Tbilisi calendar day, across concurrent
+processes. Failures, crashes, startup failures and ambiguous outcomes retain their
+slot; no retry, midnight replay, fallback model or recursive analysis. A dead
+inflight attempt becomes unknown after 90 seconds without reclaiming admission.
 
-## Observation and incident identity
+`wd_days.tokens` is legacy policy reservation, never billing. `actual_admissions`
+counts conservative attempts, not proven HTTP calls or charges. `llm_calls`
+counts completions with a verified model route; ambiguous attempts may have cost
+money. `llm_tokens=null` means aggregate actual consumption is unknown. Per-run
+reported usage is retained when supplied. **There is no exact total token cap.**
 
-Run from a separate zero-model scheduler `command` payload. Supply the exact
-mail job ID **and** store key; read only that row, never other jobs. This covers
-mail scheduler/trigger/model/tool execution failures, disabled jobs, scheduling
-errors and >max(1h,3 intervals) inactivity. It reads guarded structural JSON
-fields, not payloads, errors, run summaries, mail or credentials. An old
-lastRunStatus=error with newer trigger evaluation and consecutiveErrors=0 is
-healthy; lastTriggerEval alone is not sufficient when errors remain nonzero.
+The explicitly selected model is openai/gpt-6.1-sol with thinking high and a
+pinned operator-supplied OpenAI OAuth profile. No profile or model fallback is
+configured. The installed `openclaw agent exec` runs one isolated headless turn:
+no inherited model fallback chain, empty workspace, skipBootstrap, 16384 context
+window, deny-all tools/native delegation, read-only native sandbox, no approvals,
+60-second runtime deadline and 70-second process-tree deadline. The caller's
+100-second alarm also covers metadata observation and completion publication.
+Prompt input is at most 4096 UTF-8 bytes of incident identity/lane/timing/counters;
+mail bodies, addresses, subjects, raw errors and credentials are not included.
+There are zero analyzer tools (stricter than the earlier four-read-only ceiling).
+Output is bounded at 65536 bytes and persisted text at 2400 characters. These
+bounds are not a provider billing guarantee or a total-token hard cap.
 
-Read-only/query_only connections project durable runtime error occurrence
-counters, pending summary batches, held/pending context and notify effects and
-Seen intents. Nighttime pending notify is expected, not a fault. Unreplayed
-error fallback journal is detected by size/offset only. Each source projection
-has a 2048-row cap and a 2s SQLite VM deadline; source uncertainty becomes
-`mail_observation_unavailable`, not healthy recovery. Main invocation has a 25s
-alarm. SQLite snapshots are separately consistent; sustained checks absorb
-cross-database transients. Health checking is not a global outage guarantee.
+The private analyzer config contains only `profile` and `openclaw_config` (the
+read-only credential-routing source). It cannot supply a command, alternate
+model, fallback, prompt or notification destination. Existing dependencies and
+installed native runtime are reused; no Gateway config is written or restarted.
 
-First successful observation baselines historical error counters without replay.
-Current unresolved structural failures are candidates on subsequent checks.
-New runtime error rows/counter increases are events even if their alert was sent.
-Stable lanes are scheduler, observer and the five fixed mail components. Outbox
-and Seen findings share their matching runtime component lane. An open lane
-incident survives all fingerprint/code/scope changes; repeats increment its
-counter. A new generation requires at least 900 seconds of continuously observed
-health with no intervening failure. Runtime event recovery additionally requires
-independent successful mail scheduler activity newer than the observed event.
-A provider receipt or sent error counter never resolves an incident. Content
-failures cannot be proven healed by a successful poll, so their runtime-event
-incidents stay report-only/open: no automatic content-recovery evidence adapter
-is installed. Their ledger must not be deleted to force another analysis. Different
-simultaneous component failures may be distinct incidents, sharing the daily cap.
+## Completion and notification
 
-A candidate becomes sustained after 300 seconds and at least a later observation.
-A transient that recovers before admission uses no decision slot. Scheduling
-checks every five minutes is recommended; no check has to invoke a model.
-SQLite BEGIN IMMEDIATE + unique open-lane index protects concurrent admission.
-Durable terminal decisions precede any delivery; process interruption does not
-make an incident eligible again. The WAL ledger uses synchronous FULL and 0600.
-Do not remove the ledger to reset budgets or dedup.
+New error alerts keep the existing lifecycle error slot, quiet hours and held
+unknown/inflight semantics. Paid-policy alerts say analysis is separate, without
+claiming zero model calls or a hard-cap block. Analyzer errors are stored only in
+wd_analysis and cannot feed observation recursively.
 
-## Recovery and notification
+Completed analysis is atomically claimed for one `chat.inject` into the existing
+MAIN mail error session. A positive MAIN message receipt is required before the
+MAIN-owned single-call Telegram adapter may publish the result to that exact
+mail topic. No extra MAIN model turn is started. Both MAIN context and Telegram
+notification have independent durable claim/receipt slots. Pending is eligible;
+inflight/unknown/rejected is held without blind resend. Quiet hours remain
+10:00–23:59 Asia/Tbilisi, checked again at transport. A lost ACK is not proof of
+delivery; no end-to-end exactly-once claim is made. MAIN receives programming
+escalation as text for a concrete handoff, never a new competing writer.
 
-**Report-only.** No applicable, pre-authorized automatic repair is safe here.
-No resend, cursor reset, DB restore, receipt rewrite, blanket restart, code fix,
-deploy, SMTP or model-switch action exists. Normal runtime work remains owned
-by its existing helpers. This watchdog does not force a tick or scheduler run.
+Auto-repair remains report-only: no SMTP, resend, cursor/DB reset, receipt rewrite,
+code editing, deploy, restart or model switch is delegated to the analyzer.
 
-Each admitted incident publishes one durable error slot through the existing
-lifecycle outbox, single-call Telegram adapter and transport-time quiet-hours
-gate. If the originating runtime error already has an alert, reuse its exact ID
-and receipt/status, including sent, unknown, inflight or rejected. No duplicate
-message is created to add analysis. New error alerts themselves explicitly say
-unresolved/report-only, exact hard cap unavailable, zero LLM calls and MAIN check
-needed, so a normal dispatcher winning the race still conveys the outcome.
-The watchdog adds a note before pending delivery when available. A genuine new
-generation reusing a historical error fingerprint receives a new slot.
-Notification errors are excluded from observation and cannot recurse. Lost ACK
-and inflight remain held, never blindly retried; definite 429 uses existing
-bounded-backoff delivery, not a model retry. No test sends are required.
+## CLI / activation ownership
 
-A host outage prevents the process running; Gateway/scheduler outage may prevent
-scheduled checks. Telegram outage prevents receipt-backed notifications. This is
-mail-only low-cost monitoring when its host/scheduler/storage are operational,
-not independent no-cost monitoring of those systems themselves.
-
-## CLI and activation ownership
-
-```sh
+```
 python3 tools/agent_mail_watchdog.py check --state-dir STATE \
-  --scheduler-db SCHEDULER_DB --job-id EXACT_MAIL_JOB --store-key EXACT_STORE
+  --scheduler-db DB --job-id EXACT_MAIL_JOB --store-key EXACT_STORE
+python3 tools/agent_mail_watchdog.py enable-analysis --state-dir STATE \
+  --incident EXPLICIT_OPEN_PREVIOUSLY_BLOCKED_ID
+python3 tools/agent_mail_watchdog.py check-analyze --state-dir STATE \
+  --scheduler-db DB --job-id EXACT_MAIL_JOB --store-key EXACT_STORE \
+  --analyzer-config PRIVATE_CONFIG --dispatch
 python3 tools/agent_mail_watchdog.py status --state-dir STATE
 ```
 
-`check` persists observation/admission and publishes to the existing error outbox,
-but sends nothing without `--dispatch`. Ordinary `tick --effects` may service
-that outbox. A standalone scheduled check should use `--dispatch` to work when
-the summarizer cannot start. `status` never dispatches. The main entrypoint does
-not accept model, consumer, fallback, shell command or budget-override arguments.
+Without --dispatch no Telegram send occurs; an analyze command still publishes
+its completion context to MAIN. A plain check never starts a model. MAIN updates
+only the existing watcher command job to check-analyze and its command deadline;
+keep the original mail job/trigger and cursor intact. No scheduler mutation is
+performed here. Healthy/repeated checks start no model process.
 
-MAIN must validate and apply the private prepared zero-model command job,
-read it back, preserve the existing mail job and all trigger state, and check
-the first healthy run without injecting synthetic live incidents. Delivery
-mode none and failureAlert false prevent scheduler announcements bypassing
-quiet hours. No scheduler operation is performed by this repository.
-
-Rollback: MAIN disables only the watchdog schedule, restores only the previous
-lifecycle helper, removes/disables the watchdog executable, and retains
-watchdog.sqlite3, lifecycle.sqlite3 plus watchdog_notes, error outbox and journals,
-mail DB, cursor, originals, accepted summaries and receipts. Never restore an
-old database. Re-enabling uses the retained ledger; no reset or baseline replay.
+Rollback: MAIN disables paid invocation (restore the old command or disable only
+the watcher), then restores only hash-bound previous helpers. Retain all additive
+analysis/policy state and both receipt slots; never restore an old DB or remove a
+ledger to reclaim budget. Re-enable using the retained state. Host, scheduler,
+Gateway or Telegram outages can prevent observation/completion/delivery; this is
+not independent monitoring of those systems.

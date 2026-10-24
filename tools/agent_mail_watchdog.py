@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Metadata-only mail watchdog. No agent/model/process consumer is installed."""
+"""Mail-only observations and explicitly activated durable incident analysis."""
 import argparse
 from contextlib import closing
 from datetime import datetime
@@ -124,6 +124,13 @@ class Watchdog:
                 alert TEXT,origin TEXT);
             CREATE UNIQUE INDEX IF NOT EXISTS wd_open_lane ON wd_incidents(lane) WHERE closed IS NULL;
             CREATE TABLE IF NOT EXISTS wd_days(day TEXT PRIMARY KEY,decisions INTEGER NOT NULL,tokens INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS wd_policy_audit(incident TEXT PRIMARY KEY,at REAL NOT NULL,previous TEXT NOT NULL,policy TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS wd_analysis(
+                incident TEXT PRIMARY KEY,day TEXT NOT NULL,started REAL NOT NULL,
+                completed REAL,status TEXT NOT NULL,result TEXT,metadata TEXT,
+                main_status TEXT NOT NULL DEFAULT 'pending',main_receipt TEXT,
+                notify_status TEXT NOT NULL DEFAULT 'pending',notify_receipt TEXT);
+
         ''')
 
     def close(self):
@@ -132,6 +139,7 @@ class Watchdog:
     def observe(self, snapshot, now):
         self.db.execute('BEGIN IMMEDIATE')
         try:
+            self.db.execute("INSERT INTO wd_meta VALUES ('analysis_snapshot',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (encoded(snapshot),))
             first = not self.db.execute("SELECT 1 FROM wd_meta WHERE key='baseline'").fetchone()
             signals = dict(snapshot['lanes'])
             for error in snapshot['errors']:
@@ -180,11 +188,12 @@ class Watchdog:
                     self.db.execute('INSERT OR IGNORE INTO wd_days VALUES (?,0,0)', (day,))
                     budget = self.db.execute('SELECT * FROM wd_days WHERE day=?', (day,)).fetchone()
                     reserve = budget['decisions'] < CAP['daily_attempts'] and budget['tokens'] + CAP['total_tokens'] <= CAP['daily_tokens']
-                    decision = 'hard_cap_unavailable' if reserve else 'daily_budget_block'
+                    enabled = self.db.execute("SELECT 1 FROM wd_meta WHERE key='paid_analysis_v2'").fetchone()
+                    decision = 'analysis_ready' if enabled else ('hard_cap_unavailable' if reserve else 'daily_budget_block')
                     if reserve:
                         self.db.execute('UPDATE wd_days SET decisions=decisions+1,tokens=tokens+? WHERE day=?', (CAP['total_tokens'], day))
                     # Terminal durable reservation before ANY consumer or delivery.
-                    # No consumer exists: this executable cannot invoke an LLM.
+                    # The separately activated analyzer owns paid admission.
                     self.db.execute('UPDATE wd_incidents SET decision=?,day=?,reserved=? WHERE id=?',
                                     (decision, day, CAP['total_tokens'] if reserve else 0, row['id']))
             self.db.execute('COMMIT')
@@ -193,7 +202,74 @@ class Watchdog:
             raise
         return self.status()
 
+    def enable_analysis(self, incident_ids, now):
+        """Explicit audited migration, without replaying old/closed incidents."""
+        self.db.execute('BEGIN IMMEDIATE')
+        try:
+            for iid in incident_ids:
+                row = self.db.execute('SELECT * FROM wd_incidents WHERE id=?', (iid,)).fetchone()
+                if self.db.execute('SELECT 1 FROM wd_policy_audit WHERE incident=?', (iid,)).fetchone():
+                    continue
+                if not row or row['closed'] is not None or row['decision'] != 'hard_cap_unavailable':
+                    raise ValueError('policy_migration_not_eligible')
+                self.db.execute('INSERT INTO wd_policy_audit VALUES (?,?,?,?)',
+                                (iid, now, encoded(dict(row)), 'paid_analysis_v2'))
+                self.db.execute("UPDATE wd_incidents SET decision='analysis_ready' WHERE id=?", (iid,))
+            self.db.execute("INSERT OR IGNORE INTO wd_meta VALUES ('paid_analysis_v2',?)", (str(now),))
+            self.db.execute('COMMIT')
+        except BaseException:
+            self.db.execute('ROLLBACK')
+            raise
+
+    def claim_analysis(self, now):
+        self.db.execute('BEGIN IMMEDIATE')
+        try:
+            row = self.db.execute("SELECT * FROM wd_incidents WHERE decision='analysis_ready' AND closed IS NULL AND (healthy_since IS NULL OR EXISTS(SELECT 1 FROM wd_policy_audit WHERE incident=wd_incidents.id)) ORDER BY opened,id LIMIT 1").fetchone()
+            if row is None:
+                self.db.execute('COMMIT')
+                return None
+            day = datetime.fromtimestamp(now, TZ).date().isoformat()
+            count = self.db.execute('SELECT count(*) FROM wd_analysis WHERE day=?', (day,)).fetchone()[0]
+            if count >= CAP['daily_attempts']:
+                self.db.execute("UPDATE wd_incidents SET decision='analysis_daily_block' WHERE id=?", (row['id'],))
+                self.db.execute('COMMIT')
+                return None
+            self.db.execute("INSERT INTO wd_analysis(incident,day,started,status) VALUES (?,?,?,'inflight')", (row['id'], day, now))
+            self.db.execute("UPDATE wd_incidents SET decision='analysis_admitted' WHERE id=?", (row['id'],))
+            self.db.execute('COMMIT')
+            return dict(row)
+        except BaseException:
+            self.db.execute('ROLLBACK')
+            raise
+
+    def expire_analysis(self, now):
+        # An abandoned/unknown process never becomes retryable.
+        self.db.execute("UPDATE wd_analysis SET completed=?,status='unknown',result=? WHERE completed IS NULL AND started<?",
+                        (now, 'Разбор прерван или его исход неизвестен; admission сохранён, автоматического повтора нет.', now-90))
+
+    def analyze_one(self, consumer, now):
+        # Crash after admission is conservatively spent, never reclaimed.
+        row = self.claim_analysis(now)
+        if not row:
+            return None
+        try:
+            snapshot = self.db.execute("SELECT value FROM wd_meta WHERE key='analysis_snapshot'").fetchone()
+            observed = json.loads(snapshot[0]) if snapshot else {}
+            row['observation'] = {'valid': observed.get('valid'), 'lane': observed.get('lanes', {}).get(row['lane'], {}),
+                                  'scheduler_success': observed.get('success', 0)}
+            result = consumer(row)
+        except Exception:
+            result = {'status': 'unknown', 'text': 'Анализатор не завершил разбор; автоматического повтора нет.', 'metadata': {}}
+        status = result.get('status') if result.get('status') in ('ok', 'error', 'timeout', 'unknown') else 'unknown'
+        self.db.execute('UPDATE wd_analysis SET completed=?,status=?,result=?,metadata=? WHERE incident=? AND completed IS NULL',
+                        (time.time(), status, result.get('text', '')[:2400], encoded(result.get('metadata', {})), row['id']))
+        return row['id']
+
     def publish(self, ledger):
+        for incident in self.db.execute("SELECT alert,decision FROM wd_incidents WHERE decision LIKE 'analysis_%' AND alert IS NOT NULL"):
+            with ledger.db:
+                ledger.db.execute("UPDATE watchdog_notes SET decision=? WHERE error_id=? AND EXISTS(SELECT 1 FROM errors WHERE id=? AND status='pending')",
+                                  (incident['decision'], incident['alert'], incident['alert']))
         for row in self.db.execute('SELECT * FROM wd_incidents WHERE decision IS NOT NULL AND alert IS NULL ORDER BY opened,id').fetchall():
             prior = self.db.execute('SELECT 1 FROM wd_incidents WHERE origin=? AND id!=? AND alert IS NOT NULL',
                                     (row['origin'], row['id'])).fetchone() if row['origin'] else None
@@ -206,7 +282,12 @@ class Watchdog:
             self.db.execute('UPDATE wd_incidents SET alert=? WHERE id=? AND alert IS NULL', (eid, row['id']))
 
     def status(self):
-        return {'status': 'ok', 'llm_calls': 0, 'llm_tokens': 0, 'consumer': 'disabled_hard_cap_unavailable',
+        analyses = [dict(r) for r in self.db.execute('SELECT * FROM wd_analysis ORDER BY started DESC LIMIT 100')]
+        enabled = bool(self.db.execute("SELECT 1 FROM wd_meta WHERE key='paid_analysis_v2'").fetchone())
+        return {'status': 'ok', 'llm_calls': sum(bool(json.loads(r['metadata'] or '{}').get('model_verified')) for r in analyses),
+                'llm_tokens': None if analyses else 0, 'actual_admissions': self.db.execute('SELECT count(*) FROM wd_analysis').fetchone()[0],
+                'analysis': analyses, 'hard_token_cap': False,
+                'consumer': 'incident_paid_v2' if enabled else 'disabled_hard_cap_unavailable',
                 'recovery': 'report_only', 'caps': CAP,
                 'incidents': [dict(r) for r in self.db.execute('SELECT * FROM wd_incidents ORDER BY opened DESC,id LIMIT 100')],
                 'days': [dict(r) for r in self.db.execute('SELECT * FROM wd_days ORDER BY day DESC LIMIT 8')]}
@@ -214,24 +295,46 @@ class Watchdog:
 
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument('command', choices=('check', 'status'))
+    p.add_argument('command', choices=('check', 'status', 'enable-analysis', 'analyze', 'check-analyze'))
     p.add_argument('--state-dir', type=Path, required=True)
     p.add_argument('--scheduler-db', type=Path)
     p.add_argument('--job-id')
     p.add_argument('--store-key')
     p.add_argument('--dispatch', action='store_true')
+    p.add_argument('--incident', action='append', default=[])
+    p.add_argument('--analyzer-config', type=Path)
     args = p.parse_args(argv)
-    if args.command == 'check' and not all((args.scheduler_db, args.job_id, args.store_key)):
+    if args.command in ('check', 'check-analyze') and not all((args.scheduler_db, args.job_id, args.store_key)):
         p.error('check requires exact scheduler-db, job-id and store-key')
     if args.command == 'status' and args.dispatch:
         p.error('status cannot dispatch')
+    if args.command in ('analyze', 'check-analyze') and not args.analyzer_config:
+        p.error('analyze requires analyzer-config')
     def deadline(signum, frame):
         raise TimeoutError('watchdog_deadline')
     signal.signal(signal.SIGALRM, deadline)
-    signal.alarm(25)
+    signal.alarm(100 if args.command in ('analyze', 'check-analyze') else 25)
     try:
         with closing(Watchdog(args.state_dir / 'watchdog.sqlite3')) as watcher:
-            if args.command == 'check':
+            if args.command == 'enable-analysis':
+                watcher.enable_analysis(args.incident, time.time())
+                with closing(Ledger(args.state_dir)) as ledger:
+                    watcher.publish(ledger)
+                delivery = {'status': 'disabled'}
+            elif args.command in ('analyze', 'check-analyze'):
+                from agent_mail_analyzer import Consumer, deliver
+                consumer = Consumer(args.analyzer_config, args.state_dir)
+                if args.command == 'check-analyze':
+                    watcher.observe(collect(args.state_dir, args.scheduler_db, args.job_id, args.store_key, time.time()), time.time())
+                    with closing(Ledger(args.state_dir)) as ledger:
+                        watcher.publish(ledger)
+                        if args.dispatch:
+                            from agent_mail_router import Telegram
+                            ledger.dispatch_error(Telegram())
+                watcher.expire_analysis(time.time())
+                watcher.analyze_one(consumer, time.time())
+                delivery = deliver(watcher, consumer, args.dispatch)
+            elif args.command == 'check':
                 watcher.observe(collect(args.state_dir, args.scheduler_db, args.job_id, args.store_key, time.time()), time.time())
                 with closing(Ledger(args.state_dir)) as ledger:
                     watcher.publish(ledger)

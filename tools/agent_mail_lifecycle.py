@@ -139,10 +139,13 @@ class Ledger:
                 '\nПовторений: ' + str(row['occurrences']) +
                 '\nОшибка сохранена; данные и cursor не сбрасываются.\nMAIL-ERROR-' + row['id'])
         note = self.db.execute('SELECT decision FROM watchdog_notes WHERE error_id=?', (row['id'],)).fetchone()
-        reason = ('суточный бюджет исчерпан' if note and note[0] == 'daily_budget_block' else
-                  'точный hard cap input+output+reasoning недоступен')
-        text += ('\nWatchdog: инцидент не устранён; только наблюдение. Авторазбор заблокирован: ' + reason +
-                 '. LLM вызовов: 0. Нужна проверка MAIN; автоматического повтора разбора нет.')
+        if note and note[0].startswith('analysis_'):
+            text += '\nWatchdog: платный разбор в отдельном durable slot; максимум один на инцидент, без автоматического повтора. Результат придёт отдельно. Инцидент не устранён.'
+        elif note:
+            reason = ('суточный бюджет исчерпан' if note[0] == 'daily_budget_block' else
+                      'точный hard cap input+output+reasoning недоступен')
+            text += ('\nWatchdog: инцидент не устранён; только наблюдение. Авторазбор заблокирован: ' + reason +
+                     '. LLM вызовов: 0. Нужна проверка MAIN; автоматического повтора разбора нет.')
         # Atomic claim excludes simultaneous router/worker dispatchers.
         with self.db:
             changed = self.db.execute("UPDATE errors SET status='inflight',attempts=attempts+1 WHERE id=? AND status='pending'",

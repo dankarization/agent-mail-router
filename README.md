@@ -72,9 +72,10 @@ Already delivered mail is never replayed by changing a route.
 ## Optional mail-only watchdog
 
 [Incident watchdog](docs/watchdog.md) adds deterministic metadata observations,
-durable admission and existing quiet-hours error delivery. LLM analysis is
-fail-closed until an exact total-token hard cap is enforceable. Activation is
-operator-owned; cloning/testing creates no schedule.
+durable admission and existing quiet-hours error delivery. Paid incident analysis is explicitly activated, one per incident and at most
+two conservative admissions/day, with a fixed High model and no retries/fallbacks.
+There is no exact total-token cap. Activation is operator-owned; cloning/testing
+creates no schedule.
 
 ## Behavioral boundaries
 

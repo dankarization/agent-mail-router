@@ -10,8 +10,8 @@
     },
     {
       "path": "README.md",
-      "bytes": 4705,
-      "sha256": "d4f1d2ed90fe9b896be5f60549e08783ab17d85987a2cef5c420459f838c254f"
+      "bytes": 4820,
+      "sha256": "c72590297845e6aa00000406e239eeaa2509525bd77d5fc33f43d727de0db1df"
     },
     {
       "path": "docs/configuration.md",
@@ -30,8 +30,8 @@
     },
     {
       "path": "docs/watchdog.md",
-      "bytes": 7777,
-      "sha256": "57a26db913b32ae692c46729d4b92999f592c7e6e889c5536fc2688143dea64d"
+      "bytes": 5849,
+      "sha256": "2a033f593aca980073173f5533c1a84bbc3570b3d9b53dace6c95ee39f188d44"
     },
     {
       "path": "examples/routes.example.json",
@@ -49,14 +49,19 @@
       "sha256": "5ee51b0d961e6b68f39885ecfde217b620c0f9c3df5b1703a29820a660a1be60"
     },
     {
+      "path": "tools/agent_mail_analyzer.py",
+      "bytes": 8739,
+      "sha256": "f0131bdfe031cc71c73629e7ef6bb96020eec56769656f6cde239937c60bde81"
+    },
+    {
       "path": "tools/agent_mail_content.py",
       "bytes": 27437,
       "sha256": "38ae2fc4133b49ac33515b9dba4ed0814fcbbdb555fdc9b79492f7c599f0ad71"
     },
     {
       "path": "tools/agent_mail_lifecycle.py",
-      "bytes": 10533,
-      "sha256": "9d66b143cb80a16a0a2fc499315a227ce4bce7f96912be2cf8f76721a1c9158b"
+      "bytes": 10903,
+      "sha256": "fd531eb836ee36ee88b328db2c91009322ce16e3d28c702aed0cef7c6d66e2f5"
     },
     {
       "path": "tools/agent_mail_router.py",
@@ -80,8 +85,13 @@
     },
     {
       "path": "tools/agent_mail_watchdog.py",
-      "bytes": 15478,
-      "sha256": "e769e19b74d462d83e67593fa7348750bb0030edf45f879c6104c6a77ea6afb8"
+      "bytes": 22804,
+      "sha256": "73d933bf185011855f3e1c7ae224b22d25d95bd371fee7195f1b24698eb7d4f3"
+    },
+    {
+      "path": "tools/tests/test_agent_mail_analyzer.py",
+      "bytes": 11687,
+      "sha256": "7da1b89ce9347006c7e7dd42dea994527007cb6c5a34eff79c1856fe1c28a7a9"
     },
     {
       "path": "tools/tests/test_agent_mail_completion.py",
