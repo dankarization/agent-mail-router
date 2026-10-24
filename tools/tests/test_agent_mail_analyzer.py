@@ -136,6 +136,11 @@ class AnalyzerTests(unittest.TestCase):
         config=self.root/'analyzer.json';config.write_text(json.dumps({'profile':profile,'openclaw_config':str(base)}))
         consumer=a.Consumer(config,self.state)
         def process(argv,**kwargs):
+            if argv[1:3] == ['models','status']:
+                self.assertEqual(argv[argv.index('--agent')+1], 'main')
+                kwargs['stdout'].write(json.dumps(self.health(profile)).encode())
+                fake=Mock();fake.returncode=0;fake.communicate.return_value=(None,None)
+                return fake
             self.assertEqual(argv[1:3],['agent','exec'])
             self.assertNotIn('--fallback',argv)
             self.assertEqual(argv[argv.index('--thinking')+1],'high')
@@ -147,7 +152,7 @@ class AnalyzerTests(unittest.TestCase):
         with patch.object(a.subprocess,'Popen',side_effect=process) as popen:
             self.w.analyze_one(consumer,self.now+400)
             self.w.analyze_one(consumer,self.now+500)
-            self.assertEqual(popen.call_count,1)
+            self.assertEqual(popen.call_count,2)
             self.assertLessEqual(len(popen.return_value.communicate.call_args.args[0]) if popen.return_value.communicate.call_args else 0,a.MAX_CONTEXT)
         self.assertEqual(self.w.status()['analysis'][0]['status'],'ok')
 
@@ -254,3 +259,125 @@ class AnalyzerTests(unittest.TestCase):
             gateway.return_value.inject.assert_not_called()
             telegram.return_value.send.assert_not_called()
             self.assertEqual(self.w.status()['analysis'][0]['notify_status'],'unknown')
+
+    @staticmethod
+    def health(profile, usable=True):
+        return {'auth': {'unusableProfiles': [],
+                         'oauth': {'profiles': [{'profileId': profile, 'status': 'ok'}]},
+                         'runtimeAuthRoutes': [{'provider': 'openai', 'runtime': 'codex',
+                                               'status': 'usable' if usable else 'unavailable'}]}}
+
+    def fixture_consumer(self, fallback=False):
+        profile = 'openai:primary@example.invalid'
+        secondary = 'openai:secondary@example.invalid'
+        base = self.root/'base.json'
+        base.write_text(json.dumps({'auth': {'profiles': {
+            p: {'provider': 'openai', 'mode': 'oauth'} for p in (profile, secondary)}}}))
+        config = self.root/'analyzer.json'
+        cfg = {'profile': profile, 'openclaw_config': str(base)}
+        if fallback:
+            cfg['fallback_profile'] = secondary
+        config.write_text(json.dumps(cfg))
+        return a.Consumer(config, self.state), profile, secondary
+
+    def test_slow_preflight_shares_budget_and_single_pinned_dispatch(self):
+        consumer, primary, secondary = self.fixture_consumer(True)
+        self.enable(); self.admit()
+        health = self.health(secondary)
+        health['auth']['unusableProfiles'] = [{'profileId': primary}]
+        def process(argv, **kwargs):
+            if argv[1:3] == ['models', 'status']:
+                result = health
+            else:
+                self.assertEqual(argv[argv.index('--timeout')+1], '49')
+                self.assertEqual(argv[argv.index('--model')+1], a.MODEL+'@'+secondary)
+                pinned = json.loads(Path(argv[argv.index('--config')+1]).read_text())
+                self.assertEqual(pinned['auth']['order']['openai'], [secondary])
+                result = {'ok': True, 'provider': 'openai', 'model': 'gpt-6.1-sol', 'final': 'Test'}
+            kwargs['stdout'].write(json.dumps(result).encode())
+            fake = Mock(returncode=0)
+            return fake
+        # consume start, preflight start/end (25s), budget calculation, dispatch start/end.
+        with patch.object(a.time, 'monotonic', side_effect=[0, 0, 25.3, 25.3, 25.3, 30]), patch.object(a.subprocess, 'Popen', side_effect=process) as popen:
+            self.w.analyze_one(consumer, self.now+400)
+            self.w.analyze_one(consumer, self.now+500)
+        self.assertEqual(popen.call_count, 2)
+        row = self.w.status()['analysis'][0]
+        meta = json.loads(row['metadata'])
+        self.assertEqual(row['status'], 'ok')
+        self.assertFalse(meta['thinking_verified'])
+        self.assertLessEqual(meta['preflight']['elapsed_seconds'] + meta['requested_deadline'] + 10, a.CONSUMER_DEADLINE)
+
+    def test_preflight_timeout_is_terminal_without_dispatch_or_raw_error(self):
+        consumer, profile, _ = self.fixture_consumer()
+        self.enable(); self.admit()
+        def process(argv, **kwargs):
+            kwargs['stderr'].write(b'PRIVATE credential error')
+            fake = Mock(pid=123, returncode=-9)
+            fake.communicate.side_effect = a.subprocess.TimeoutExpired(argv, a.PREFLIGHT_DEADLINE)
+            return fake
+        with patch.object(a.subprocess, 'Popen', side_effect=process) as popen, patch.object(a.os, 'killpg') as kill:
+            self.w.analyze_one(consumer, self.now+400)
+            self.w.analyze_one(consumer, self.now+500)
+        self.assertEqual(popen.call_count, 1)
+        kill.assert_called_once_with(123, a.signal.SIGKILL)
+        row = self.w.status()['analysis'][0]
+        meta = json.loads(row['metadata'])
+        self.assertEqual((row['status'], meta['stage'], meta['error_kind']), ('timeout', 'preflight', 'process_deadline'))
+        self.assertNotIn('PRIVATE', row['metadata'])
+        self.assertFalse(meta['provider_dispatch_verified'])
+        self.assertEqual(self.w.status()['actual_admissions'], 1)
+
+    def test_preflight_failures_never_dispatch_or_failover_after_start(self):
+        for failure in ('route', 'unavailable', 'nonzero', 'json', 'start'):
+            with self.subTest(failure=failure):
+                consumer, profile, _ = self.fixture_consumer()
+                row = {'id': 'fixture', 'lane': 'scheduler', 'generation': 1, 'opened': 1, 'last': 2, 'repeats': 1, 'healthy_since': None}
+                health = self.health(profile, usable=failure != 'route')
+                if failure == 'unavailable':
+                    health['auth']['unusableProfiles'] = [{'profileId': profile}]
+                def process(argv, **kwargs):
+                    if failure == 'start':
+                        raise OSError('PRIVATE')
+                    kwargs['stdout'].write(b'PRIVATE invalid output' if failure == 'json' else json.dumps(health).encode())
+                    return Mock(returncode=1 if failure == 'nonzero' else 0)
+                with patch.object(a.subprocess, 'Popen', side_effect=process) as popen:
+                    result = consumer(row)
+                self.assertEqual(popen.call_count, 1)
+                self.assertEqual(result['status'], 'error')
+                self.assertEqual(result['metadata']['stage'], 'preflight')
+                self.assertNotIn('PRIVATE', json.dumps(result))
+
+    def test_dispatch_timeout_preserves_preflight_and_never_retries_profile(self):
+        consumer, profile, _ = self.fixture_consumer(True)
+        row = {'id': 'fixture', 'lane': 'scheduler', 'generation': 1, 'opened': 1, 'last': 2, 'repeats': 1, 'healthy_since': None}
+        def process(argv, **kwargs):
+            fake = Mock(pid=123, returncode=0)
+            if argv[1:3] == ['models', 'status']:
+                kwargs['stdout'].write(json.dumps(self.health(profile)).encode())
+            else:
+                fake.returncode = -9
+                fake.communicate.side_effect = a.subprocess.TimeoutExpired(argv, 70)
+            return fake
+        with patch.object(a.subprocess, 'Popen', side_effect=process) as popen, patch.object(a.os, 'killpg'):
+            result = consumer(row)
+        self.assertEqual(popen.call_count, 2)
+        self.assertEqual(result['status'], 'timeout')
+        self.assertEqual(result['metadata']['stage'], 'dispatch')
+        self.assertEqual(result['metadata']['profile'], profile)
+        self.assertEqual(result['metadata']['preflight']['process_exit'], 0)
+
+    def test_nonzero_or_malformed_dispatch_not_accepted_as_verified_completion(self):
+        consumer, profile, _ = self.fixture_consumer()
+        row = {'id': 'fixture', 'lane': 'scheduler', 'generation': 1, 'opened': 1, 'last': 2, 'repeats': 1, 'healthy_since': None}
+        for malformed in (False, True):
+            def process(argv, **kwargs):
+                health = argv[1:3] == ['models', 'status']
+                result = self.health(profile) if health else {'ok': True, 'provider': 'openai', 'model': 'gpt-6.1-sol', 'final': 'Test'}
+                kwargs['stdout'].write(b'PRIVATE' if malformed and not health else json.dumps(result).encode())
+                return Mock(returncode=0 if health else 1)
+            with patch.object(a.subprocess, 'Popen', side_effect=process) as popen:
+                result = consumer(row)
+            self.assertEqual(popen.call_count, 2)
+            self.assertEqual(result['status'], 'error')
+            self.assertNotIn('PRIVATE', json.dumps(result))

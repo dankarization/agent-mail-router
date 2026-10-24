@@ -31,6 +31,16 @@ counts completions with a verified model route; ambiguous attempts may have cost
 money. `llm_tokens=null` means aggregate actual consumption is unknown. Per-run
 reported usage is retained when supplied. **There is no exact total token cap.**
 
+Consumer failures retain the preflight/dispatch stage, process-start flag,
+exit status, elapsed time and bounded output byte counts/hashes; raw stderr,
+stdout and exception strings are not persisted. A preflight failure starts no
+agent process. A started agent process is not proof of a provider request.
+The CLI envelope verifies the reported model only; it does not expose effective
+thinking, so thinking_verified remains false even when --thinking high was
+requested. Neither route health nor consumed admissions proves successful live
+analysis. Interrupted historical attempts with discarded diagnostics remain
+unverified; new code does not rewrite their rows or reclaim their admissions.
+
 The explicitly selected model is openai/gpt-6.1-sol with thinking high and a
 preferred operator-supplied OpenAI OAuth profile. An optional exact secondary
 OpenAI profile may be selected by native models-status health before dispatch,
@@ -38,9 +48,16 @@ only if the primary is unavailable; the selected profile is then pinned for the
 one turn. No post-dispatch profile failover or model fallback is configured. The installed `openclaw agent exec` runs one isolated headless turn:
 no inherited model fallback chain, empty workspace, skipBootstrap, 16384 context
 window, deny-all tools/native delegation, read-only native sandbox, no approvals,
-60-second runtime deadline and 70-second inference-process deadline. Optional native auth preflight has a
-separate 15-second deadline and never invokes a model. The caller's
-100-second alarm also covers metadata observation and completion publication.
+at most 60-second requested runtime deadline. Native models-status health runs
+for every route (including primary-only), explicitly selects the same main agent,
+requires a usable Codex route and has a 30-second process deadline without
+--probe or inference. Preflight and the single dispatch share an 85-second
+consumer budget; dispatch receives the remaining whole seconds minus a
+10-second process/cleanup margin, capped at 60 seconds. Process-group kill/reap
+has at most five extra seconds. The caller's unchanged 100-second alarm also
+covers metadata observation and completion publication; the 110-second scheduler
+limit is operator-owned. Slow startup therefore reduces model time instead of
+extending the outer deadlines.
 Prompt input is at most 4096 UTF-8 bytes of incident identity/lane/timing/counters;
 mail bodies, addresses, subjects, raw errors and credentials are not included.
 There are zero analyzer tools (stricter than the earlier four-read-only ceiling).
