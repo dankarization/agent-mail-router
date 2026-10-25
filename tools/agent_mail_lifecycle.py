@@ -153,9 +153,12 @@ class Ledger:
                 'daily_budget_block': 'Разбор заблокирован: суточный бюджет исчерпан. LLM вызовов: 0.',
                 'hard_cap_unavailable': 'Разбор заблокирован: точный hard cap input+output+reasoning недоступен. LLM вызовов: 0.',
             }
-            text += ('\nWatchdog: инцидент не устранён; recovery=report_only. ' +
+            # Repair and diagnosis are separate scopes: bounded repair only
+            # claims allowlisted, idempotent, locally observable actions.
+            text += ('\nWatchdog: инцидент не устранён; автоматическая починка ограничена ' +
+                     'allowlist идемпотентных действий и не заменяет разбор. ' +
                      messages.get(note[0], 'Статус разбора не подтверждён; нужна проверка MAIN.') +
-                     ' Автоматической починки и повторного разбора нет.')
+                     ' Кодовые ошибки и неизвестные исходы требуют handoff MAIN и не чинятся автоматически.')
         # Atomic claim excludes simultaneous router/worker dispatchers.
         with self.db:
             changed = self.db.execute("UPDATE errors SET status='inflight',attempts=attempts+1 WHERE id=? AND status='pending'",

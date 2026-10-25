@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Mail-only observations and explicitly activated durable incident analysis."""
+"""Mail-only observations, activated analysis and bounded repair."""
 import argparse
 from contextlib import closing
 from datetime import datetime
@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import signal
 import sqlite3
+import sys
 import time
 from zoneinfo import ZoneInfo
 
@@ -21,6 +22,24 @@ RECOVERY_SECONDS = 900
 MAX_ROWS = 2048
 CAP = {'total_tokens': 8000, 'daily_tokens': 16000, 'daily_attempts': 2,
        'read_only_tools': 4, 'seconds': 60}
+# Bounded repair is a separate, explicitly activated allowlist. It never
+# diagnoses, edits code, restarts services, replays an unknown outcome or
+# reclaims an analysis admission. At most one action per tick, capped attempts
+# with backoff, a durable lease against concurrent repair, and success only
+# from independently observed health on a later ordinary observation.
+REPAIR_ACTIONS = {
+    ('observer', 'error_journal_unreplayed'): {'action': 'replay_error_journal',
+                                               'attempts': 3, 'backoff': (60, 300, 900)},
+    ('mail-delivery', 'mail-delivery_overdue'): {'action': 'dispatch_pending_effect',
+                                                 'attempts': 2, 'backoff': (300, 900)},
+    ('mail-seen', 'mail-seen_held'): {'action': 'apply_seen_once',
+                                      'attempts': 2, 'backoff': (300, 900)},
+}
+REPAIR_LEASE = 120
+REPAIR_ACTION_TIMEOUT = 45
+REPAIR_ACTIONS_PER_TICK = 1
+LOCAL_REPAIRS = ('replay_error_journal',)
+REPAIR_TICK_BUDGET = 12
 
 
 def digest(value):
@@ -41,6 +60,26 @@ def limited(db, query, args=()):
     if len(rows) > MAX_ROWS:
         raise ValueError('observation_limit')
     return [dict(r) for r in rows]
+
+
+def sibling(name):
+    """Sibling helper path that survives the deployed import-prefix rename."""
+    current = Path(__file__).resolve()
+    return current.parent / current.name.replace('watchdog.py', name)
+
+
+def delegate_argv(action, state, key=None):
+    """Fixed argv for the two idempotent delegate actions; no stored argv.
+
+    The executor helper owns process launch so this observer keeps its
+    no-subprocess invariant.
+    """
+    if action == 'dispatch_pending_effect':
+        return [sys.executable, str(sibling('router.py')), '--state-dir', str(state), 'dispatch']
+    if action == 'apply_seen_once':
+        return [sys.executable, str(sibling('content.py')), '--state-dir', str(state),
+                'seen', '--key', key, '--apply']
+    raise ValueError('repair_action_unsupported')
 
 
 def scheduler(db, job, store, now):
@@ -140,8 +179,18 @@ class Watchdog:
                 completed REAL,status TEXT NOT NULL,result TEXT,metadata TEXT,
                 main_status TEXT NOT NULL DEFAULT 'pending',main_receipt TEXT,
                 notify_status TEXT NOT NULL DEFAULT 'pending',notify_receipt TEXT);
+            CREATE TABLE IF NOT EXISTS wd_repairs(
+                incident TEXT PRIMARY KEY,lane TEXT NOT NULL,code TEXT NOT NULL,
+                action TEXT NOT NULL,attempts INTEGER NOT NULL DEFAULT 0,
+                first REAL NOT NULL,last REAL NOT NULL,
+                next_attempt REAL NOT NULL DEFAULT 0,lease_until REAL NOT NULL DEFAULT 0,
+                outcome TEXT NOT NULL,result_code TEXT,verified REAL);
 
         ''')
+        # Additive durable lane classification; pre-existing rows stay NULL and
+        # are reclassified by the next ordinary observation.
+        if 'code' not in {row[1] for row in self.db.execute('PRAGMA table_info(wd_incidents)')}:
+            self.db.execute('ALTER TABLE wd_incidents ADD COLUMN code TEXT')
 
     def close(self):
         self.db.close()
@@ -200,17 +249,20 @@ class Watchdog:
                         if not row:
                             generation = self.db.execute('SELECT COALESCE(MAX(generation),0)+1 FROM wd_incidents WHERE lane=?', (lane,)).fetchone()[0]
                             iid = digest([lane, generation])
-                            self.db.execute('INSERT INTO wd_incidents(id,lane,generation,opened,last,event,repeats,origin) VALUES (?,?,?,?,?,?,1,?)',
-                                            (iid, lane, generation, now, now, signal_row['event'], signal_row.get('origin')))
+                            self.db.execute('INSERT INTO wd_incidents(id,lane,generation,opened,last,event,repeats,origin,code) VALUES (?,?,?,?,?,?,1,?,?)',
+                                            (iid, lane, generation, now, now, signal_row['event'], signal_row.get('origin'), signal_row.get('code')))
                         else:
-                            self.db.execute('UPDATE wd_incidents SET last=?,event=?,repeats=repeats+1,healthy_since=NULL,origin=COALESCE(origin,?) WHERE id=?',
-                                            (now if signal_row['event'] != row['event'] else row['last'], signal_row['event'], signal_row.get('origin'), row['id']))
+                            self.db.execute('UPDATE wd_incidents SET last=?,event=?,repeats=repeats+1,healthy_since=NULL,origin=COALESCE(origin,?),code=? WHERE id=?',
+                                            (now if signal_row['event'] != row['event'] else row['last'], signal_row['event'], signal_row.get('origin'), signal_row.get('code'), row['id']))
                     elif row and not snapshot['valid']:
                         self.db.execute('UPDATE wd_incidents SET healthy_since=NULL WHERE id=?', (row['id'],))
                     elif row and snapshot['valid']:
                         since = row['healthy_since'] if row['healthy_since'] is not None else now
-                        self.db.execute('UPDATE wd_incidents SET healthy_since=?,closed=? WHERE id=?',
-                                        (since, now if now - since >= RECOVERY_SECONDS else None, row['id']))
+                        closed = now if now - since >= RECOVERY_SECONDS else None
+                        self.db.execute('UPDATE wd_incidents SET healthy_since=?,closed=? WHERE id=?', (since, closed, row['id']))
+                        if closed is not None:
+                            # Independent health only; never the action's own start.
+                            self.db.execute("UPDATE wd_repairs SET outcome='recovered',verified=? WHERE incident=? AND outcome='attempted'", (now, row['id']))
                 for row in self.db.execute('SELECT * FROM wd_incidents WHERE closed IS NULL AND decision IS NULL AND healthy_since IS NULL AND opened<=?',
                                            (now - STABLE_SECONDS,)).fetchall():
                     day = datetime.fromtimestamp(now, TZ).date().isoformat()
@@ -230,6 +282,111 @@ class Watchdog:
             self.db.execute('ROLLBACK')
             raise
         return self.status()
+
+    def enable_repair(self, actions, now):
+        """Explicit audited activation of individual repair actions."""
+        with self.db:
+            for action in actions:
+                if action not in {spec['action'] for spec in REPAIR_ACTIONS.values()}:
+                    raise ValueError('repair_action_unknown')
+                self.db.execute("INSERT OR IGNORE INTO wd_meta VALUES (?,?)", ('repair_action:' + action, 'v1:' + str(now)))
+
+    def repair_actions(self):
+        return {spec['action'] for spec in REPAIR_ACTIONS.values()
+                if self.db.execute('SELECT 1 FROM wd_meta WHERE key=?', ('repair_action:' + spec['action'],)).fetchone()}
+
+    def plan(self, action):
+        """Read-only candidate discovery; never mutates another store."""
+        state = Path(self.db.execute('PRAGMA database_list').fetchone()[2]).parent
+        if action == 'replay_error_journal':
+            journal = state / 'errors-fallback.jsonl'
+            return {'kind': 'local', 'bytes': journal.stat().st_size if journal.exists() else 0}
+        if action == 'dispatch_pending_effect':
+            with closing(readonly(state / 'mail.sqlite3')) as db:
+                held = db.execute("SELECT count(*) FROM effects WHERE status IN ('inflight','unknown','rejected')").fetchone()[0]
+                pending = db.execute("SELECT count(*) FROM effects WHERE status='pending'").fetchone()[0]
+            if held or not pending:
+                return {'kind': 'delegate', 'argv': None, 'reason': 'no_safe_pending_candidate'}
+            return {'kind': 'delegate', 'argv': delegate_argv(action, state)}
+        if action == 'apply_seen_once':
+            with closing(readonly(state / 'lifecycle.sqlite3')) as db:
+                row = db.execute("SELECT key FROM seen WHERE status='pending' ORDER BY rowid LIMIT 1").fetchone()
+            if not row:
+                return {'kind': 'delegate', 'argv': None, 'reason': 'no_pending_seen'}
+            return {'kind': 'delegate', 'argv': delegate_argv(action, state, row[0]), 'key': row[0]}
+        raise ValueError('repair_action_unsupported')
+
+    def repair(self, now, runner=None, budget=REPAIR_TICK_BUDGET):
+        """One bounded allowlisted repair for a currently open, unhealed incident.
+
+        Attempts and a lease are durably claimed before any action; unknown or
+        failed outcomes are never retried. Only a later ordinary healthy
+        observation verifies a claimed success. Incident rows, cursors,
+        receipts, admissions and summaries are never modified here. Process
+        launch is owned by the separate executor helper.
+        """
+        active = self.repair_actions()
+        self.db.execute('BEGIN IMMEDIATE')
+        try:
+            claimed = None
+            for row in self.db.execute("SELECT * FROM wd_incidents WHERE closed IS NULL AND healthy_since IS NULL AND code IS NOT NULL ORDER BY opened,id").fetchall():
+                spec = REPAIR_ACTIONS.get((row['lane'], row['code']))
+                if not spec or spec['action'] not in active:
+                    continue
+                prior = self.db.execute('SELECT * FROM wd_repairs WHERE incident=?', (row['id'],)).fetchone()
+                attempts = prior['attempts'] if prior else 0
+                if prior and (prior['outcome'] == 'unknown' or attempts >= spec['attempts']
+                              or prior['next_attempt'] > now or prior['lease_until'] > now):
+                    continue
+                plan = self.plan(spec['action'])
+                first = prior['first'] if prior else now
+                delay = spec['backoff'][min(attempts, len(spec['backoff']) - 1)]
+                self.db.execute('''INSERT INTO wd_repairs
+                    (incident,lane,code,action,attempts,first,last,next_attempt,lease_until,outcome,result_code,verified)
+                    VALUES (?,?,?,?,?,?,?,?,?,'attempted',NULL,NULL) ON CONFLICT(incident) DO UPDATE SET
+                    code=excluded.code,action=excluded.action,attempts=excluded.attempts,last=excluded.last,
+                    next_attempt=excluded.next_attempt,lease_until=excluded.lease_until,
+                    outcome=excluded.outcome,result_code=NULL''',
+                    (row['id'], row['lane'], row['code'], spec['action'], attempts + 1, first, now,
+                     now + delay, now + REPAIR_LEASE))
+                claimed = {'incident': row['id'], 'lane': row['lane'], 'action': spec['action'], 'plan': plan}
+                break
+            self.db.execute('COMMIT')
+        except BaseException:
+            self.db.execute('ROLLBACK')
+            raise
+        if claimed is None:
+            return {'status': 'idle'}
+        return self._execute_repair(claimed, runner, budget)
+
+    def _execute_repair(self, claimed, runner, budget):
+        started = time.monotonic()
+        action, plan = claimed['action'], claimed['plan']
+        outcome, code = 'ok', None
+        try:
+            if action in LOCAL_REPAIRS:
+                state = Path(self.db.execute('PRAGMA database_list').fetchone()[2]).parent
+                with closing(Ledger(state)) as ledger:
+                    ledger.close()
+                code = 'repair_error_journal_replayed'
+            elif plan.get('argv') is None:
+                outcome, code = 'skipped', plan.get('reason')
+            elif runner is None:
+                # No executor attached: classify only, never act.
+                outcome, code = 'skipped', 'repair_executor_required'
+            else:
+                remaining = int(budget - (time.monotonic() - started))
+                if remaining < 2:
+                    outcome, code = 'failed', 'repair_budget_exhausted'
+                else:
+                    result = runner(plan['argv'], timeout=min(REPAIR_ACTION_TIMEOUT, remaining))
+                    outcome, code = result['status'], result['code']
+        except Exception:
+            outcome, code = 'failed', 'repair_local_failed'
+        with self.db:
+            self.db.execute('UPDATE wd_repairs SET outcome=?,result_code=?,lease_until=0 WHERE incident=?',
+                            ('attempted' if outcome == 'ok' else outcome, code, claimed['incident']))
+        return {'status': outcome, 'incident': claimed['incident'], 'action': action, 'code': code}
 
     def enable_analysis(self, incident_ids, now):
         """Explicit audited migration, without replaying old/closed incidents."""
@@ -324,20 +481,29 @@ class Watchdog:
                 'llm_tokens': None if analyses else 0, 'actual_admissions': self.db.execute('SELECT count(*) FROM wd_analysis').fetchone()[0],
                 'analysis': analyses, 'hard_token_cap': False,
                 'consumer': 'incident_paid_v2' if enabled else 'disabled_hard_cap_unavailable',
-                'recovery': 'report_only', 'caps': CAP,
+                # Recovery reports what is actually permitted: bounded, allowlisted
+                # repair of specific local mail disturbances. Diagnosis and repair
+                # are separate; unsupported causes require a MAIN handoff.
+                'recovery': 'bounded_repair' if self.repair_actions() else 'report_only',
+                'supported_actions': sorted(spec['action'] for spec in REPAIR_ACTIONS.values()
+                                            if spec['action'] in self.repair_actions()),
+                'repairs': [dict(r) for r in self.db.execute('SELECT * FROM wd_repairs ORDER BY last DESC LIMIT 100')],
+                'caps': CAP,
                 'incidents': [dict(r) for r in self.db.execute('SELECT * FROM wd_incidents ORDER BY opened DESC,id LIMIT 100')],
                 'days': [dict(r) for r in self.db.execute('SELECT * FROM wd_days ORDER BY day DESC LIMIT 8')]}
 
 
-def main(argv=None):
+def main(argv=None, runner=None):
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument('command', choices=('check', 'status', 'enable-analysis', 'analyze', 'check-analyze'))
+    p.add_argument('command', choices=('check', 'status', 'enable-analysis', 'enable-repair', 'repair', 'analyze', 'check-analyze'))
     p.add_argument('--state-dir', type=Path, required=True)
     p.add_argument('--scheduler-db', type=Path)
     p.add_argument('--job-id')
     p.add_argument('--store-key')
     p.add_argument('--dispatch', action='store_true')
+    p.add_argument('--repair', action='store_true')
     p.add_argument('--incident', action='append', default=[])
+    p.add_argument('--action', action='append', default=[])
     p.add_argument('--analyzer-config', type=Path)
     args = p.parse_args(argv)
     if args.command in ('check', 'check-analyze') and not all((args.scheduler_db, args.job_id, args.store_key)):
@@ -350,6 +516,7 @@ def main(argv=None):
         raise TimeoutError('watchdog_deadline')
     signal.signal(signal.SIGALRM, deadline)
     signal.alarm(100 if args.command in ('analyze', 'check-analyze') else 25)
+    repair_result = {'status': 'disabled'}
     try:
         with closing(Watchdog(args.state_dir / 'watchdog.sqlite3')) as watcher:
             if args.command == 'enable-analysis':
@@ -357,6 +524,21 @@ def main(argv=None):
                 with closing(Ledger(args.state_dir)) as ledger:
                     watcher.publish(ledger)
                 delivery = {'status': 'disabled'}
+            elif args.command == 'enable-repair':
+                watcher.enable_repair(args.action, time.time())
+                with closing(Ledger(args.state_dir)) as ledger:
+                    watcher.publish(ledger)
+                delivery = {'status': 'disabled'}
+            elif args.command == 'repair':
+                # One bounded allowlisted action only. No observation, alert
+                # projection, analyzer, model or scheduler mutation occurs here.
+                delivery = {'status': 'disabled'}
+                repaired = watcher.repair(time.time(), runner)
+                out = watcher.status()
+                out['delivery'] = delivery
+                out['repair'] = repaired
+                print(encoded(out))
+                return 0 if out['status'] == 'ok' else 1
             elif args.command in ('analyze', 'check-analyze'):
                 from agent_mail_analyzer import Consumer, deliver
                 consumer = Consumer(args.analyzer_config, args.state_dir)
@@ -366,18 +548,25 @@ def main(argv=None):
                 # Resolve admission before alert projection, but alert before the
                 # slow consumer. A crash keeps the unique admission spent.
                 claimed = watcher.claim_analysis(time.time())
+                repaired = {'status': 'disabled'}
                 with closing(Ledger(args.state_dir)) as ledger:
                     watcher.publish(ledger)
+                    if args.repair:
+                        repaired = watcher.repair(time.time(), runner)
                     if args.command == 'check-analyze' and args.dispatch:
                         from agent_mail_router import Telegram
                         ledger.dispatch_error(Telegram())
                     watcher.analyze_claimed(consumer, claimed)
                     watcher.publish(ledger)  # Only pending notes may advance.
                 delivery = deliver(watcher, consumer, args.dispatch)
+                repair_result = repaired
             elif args.command == 'check':
                 watcher.observe(collect(args.state_dir, args.scheduler_db, args.job_id, args.store_key, time.time()), time.time())
+                repair_result = {'status': 'disabled'}
                 with closing(Ledger(args.state_dir)) as ledger:
                     watcher.publish(ledger)
+                    if args.repair:
+                        repair_result = watcher.repair(time.time(), runner)
                     if args.dispatch:
                         from agent_mail_router import Telegram
                         delivery = ledger.dispatch_error(Telegram())
@@ -387,6 +576,7 @@ def main(argv=None):
                 delivery = {'status': 'disabled'}
             out = watcher.status()
             out['delivery'] = delivery
+            out['repair'] = repair_result
     except (OSError, sqlite3.Error, ValueError, TimeoutError):
         # No recursive report-error on observer/analyzer failure.
         out = {'status': 'error', 'code': 'watchdog_unavailable', 'llm_calls': 0, 'llm_tokens': 0}

@@ -192,7 +192,8 @@ class AnalysisProjectionTests(unittest.TestCase):
                 self.ledger.dispatch_error(tg, lambda: routing.DAY)
                 text = tg.send.call_args.args[1]
                 self.assertNotIn('Результат придёт отдельно', text)
-                self.assertIn('recovery=report_only', text)
+                self.assertIn('автоматическая починка ограничена', text)
+                self.assertNotIn('recovery=report_only', text)
         before = [tuple(r) for r in self.ledger.db.execute('SELECT * FROM errors')]
         self.w.db.execute("UPDATE wd_incidents SET decision='analysis_daily_block'")
         self.w.publish(self.ledger)

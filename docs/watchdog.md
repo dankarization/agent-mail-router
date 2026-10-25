@@ -105,8 +105,25 @@ not release an uncertain Telegram slot. Quiet hours remain
 delivery; no end-to-end exactly-once claim is made. MAIN receives programming
 escalation as text for a concrete handoff, never a new competing writer.
 
-Auto-repair remains report-only: no SMTP, resend, cursor/DB reset, receipt rewrite,
-code editing, deploy, restart or model switch is delegated to the analyzer.
+Bounded repair is a separate, explicitly activated allowlist, not general
+auto-repair. It is off by default (`recovery=report_only`); after
+`enable-repair --action NAME` it reports `recovery=bounded_repair` with the exact
+enabled actions. Only a currently open, unhealed, classified incident whose
+(lane, code) pair maps to an enabled action is eligible: at most one action per
+tick, a durable attempt counter with backoff, a durable lease against concurrent
+repair, and a fixed action timeout. Actions are idempotent and re-validated
+independently by the executor helper: replay the local error journal, dispatch an
+already-pending mail effect, or apply an already-decided Seen key. A pending
+delegate is skipped while any inflight/unknown/rejected intent exists, so an
+uncertain outcome is never blindly replayed.
+
+Starting an action is not success (`outcome=attempted`). Only an independent,
+later, ordinary healthy observation sets `recovered` with a verification time.
+Unknown or failed outcomes are never retried automatically; incident history,
+cursors, receipts, admissions and summaries are never modified by repair. Repair
+never sends mail, rewrites receipts, resets a DB/cursor, edits code, deploys,
+restarts a service, switches a model or reclaims an analysis admission, and it
+never diagnoses: unsupported causes and code defects stay a MAIN handoff.
 
 ## CLI / activation ownership
 
@@ -118,7 +135,20 @@ python3 tools/agent_mail_watchdog.py enable-analysis --state-dir STATE \
 python3 tools/agent_mail_watchdog.py check-analyze --state-dir STATE \
   --scheduler-db DB --job-id EXACT_MAIL_JOB --store-key EXACT_STORE \
   --analyzer-config PRIVATE_CONFIG --dispatch
+python3 tools/agent_mail_watchdog.py enable-repair --state-dir STATE \
+  --action replay_error_journal
+python3 tools/agent_mail_watchdog.py repair --state-dir STATE
 python3 tools/agent_mail_watchdog.py status --state-dir STATE
+```
+
+The observer never launches a process itself. Process launch lives in the
+separate allowlisted executor helper `tools/agent_mail_repair.py`, which accepts
+only exact argv shapes (`run` for one delegate, `cycle` for one ordinary check
+tick plus at most one bounded repair, forwarding `runner` into the watchdog):
+
+```
+python3 tools/agent_mail_repair.py cycle --state-dir STATE \
+  --scheduler-db DB --job-id EXACT_MAIL_JOB --store-key EXACT_STORE --dispatch
 ```
 
 Without --dispatch no Telegram send occurs; an analyze command still publishes

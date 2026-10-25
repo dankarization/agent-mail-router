@@ -40,8 +40,8 @@
     },
     {
       "path": "docs/watchdog.md",
-      "bytes": 8846,
-      "sha256": "7745cb48ddd1fc2045fcb382993de43707ec452f18af45a78a9e34a84c3e9ed5"
+      "bytes": 10677,
+      "sha256": "9456f9926fb6cc7b62a26fe5225298475406a0af6dd18cc464df689afd800858"
     },
     {
       "path": "examples/readonly.example.json",
@@ -80,13 +80,18 @@
     },
     {
       "path": "tools/agent_mail_lifecycle.py",
-      "bytes": 12073,
-      "sha256": "6b61530e5fa39c21826b678ab11291aee22b0bee00c78ec5fb78baa98e1ea780"
+      "bytes": 12440,
+      "sha256": "7d044991a4d36c0e9d48f556c85737bf10a2db9d52759560d4d804118e8195be"
     },
     {
       "path": "tools/agent_mail_readonly.py",
       "bytes": 12871,
       "sha256": "bcae22314238e161a307fa7db931bf59bb206cec0c84fb0a6b49fea5c50298fa"
+    },
+    {
+      "path": "tools/agent_mail_repair.py",
+      "bytes": 5512,
+      "sha256": "e91a5091bea4488e8cc6ea43c0189c48360ed6a11d886422215b74052dc28183"
     },
     {
       "path": "tools/agent_mail_router.py",
@@ -110,8 +115,8 @@
     },
     {
       "path": "tools/agent_mail_watchdog.py",
-      "bytes": 25470,
-      "sha256": "4d3072beb9bfb5db2a196d015e850c4bc71277de8db0f8a9ab70c4c1d83a5d44"
+      "bytes": 36681,
+      "sha256": "3e6d64b2301f2cac17f9129571e2f1c0522bd360b13bd479475ed8ed3006bbda"
     },
     {
       "path": "tools/agent_mail_work.py",
@@ -135,8 +140,8 @@
     },
     {
       "path": "tools/tests/test_agent_mail_delivery_progress.py",
-      "bytes": 13060,
-      "sha256": "621cb2aba1898389391e0270c80cc90dea45991df9d2f6809c716ae0a9001dd5"
+      "bytes": 13167,
+      "sha256": "4b09c2df271234f808097d6dd2605aaa33eb80e8f41cf1ac49a4c1b6d7c8d9d5"
     },
     {
       "path": "tools/tests/test_agent_mail_lifecycle.py",
@@ -157,6 +162,11 @@
       "path": "tools/tests/test_agent_mail_recovery.py",
       "bytes": 10667,
       "sha256": "113df01605f152bc53cb3300a6ddf14ab9d437718ebed702caa93cace3a65d02"
+    },
+    {
+      "path": "tools/tests/test_agent_mail_repair_loop.py",
+      "bytes": 13614,
+      "sha256": "dbec5d9894bfeb9b134cf42ca822210a29122f100fcfe525d548d06261443b27"
     },
     {
       "path": "tools/tests/test_agent_mail_router.py",
