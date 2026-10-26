@@ -115,8 +115,8 @@
     },
     {
       "path": "tools/agent_mail_watchdog.py",
-      "bytes": 36681,
-      "sha256": "3e6d64b2301f2cac17f9129571e2f1c0522bd360b13bd479475ed8ed3006bbda"
+      "bytes": 37134,
+      "sha256": "5a92236bcb5f4dd3925ea9e5b8654d8d0de2400f02472f79efbeaef1ecf975dd"
     },
     {
       "path": "tools/agent_mail_work.py",
@@ -165,8 +165,8 @@
     },
     {
       "path": "tools/tests/test_agent_mail_repair_loop.py",
-      "bytes": 13614,
-      "sha256": "dbec5d9894bfeb9b134cf42ca822210a29122f100fcfe525d548d06261443b27"
+      "bytes": 14168,
+      "sha256": "0aee5d44b88f7b3f0cc0f965fe9d09625850da4bb15eced11dd26d410667aa09"
     },
     {
       "path": "tools/tests/test_agent_mail_router.py",

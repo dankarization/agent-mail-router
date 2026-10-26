@@ -68,6 +68,19 @@ def sibling(name):
     return current.parent / current.name.replace('watchdog.py', name)
 
 
+def sibling_stem(filename, suffix):
+    """Module stem for a sibling helper, canonical or deployed prefix."""
+    if not filename.endswith('watchdog.py'):
+        raise ValueError('repair_sibling_name')
+    return filename[:-len('watchdog.py')] + suffix
+
+
+def sibling_module(suffix):
+    """Import a sibling under this file's prefix, not a hard-coded package name."""
+    import importlib
+    return importlib.import_module(sibling_stem(Path(__file__).name, suffix))
+
+
 def delegate_argv(action, state, key=None):
     """Fixed argv for the two idempotent delegate actions; no stored argv.
 
@@ -540,7 +553,8 @@ def main(argv=None, runner=None):
                 print(encoded(out))
                 return 0 if out['status'] == 'ok' else 1
             elif args.command in ('analyze', 'check-analyze'):
-                from agent_mail_analyzer import Consumer, deliver
+                analyzer = sibling_module('analyzer')
+                Consumer, deliver = analyzer.Consumer, analyzer.deliver
                 consumer = Consumer(args.analyzer_config, args.state_dir)
                 if args.command == 'check-analyze':
                     watcher.observe(collect(args.state_dir, args.scheduler_db, args.job_id, args.store_key, time.time()), time.time())
@@ -554,8 +568,7 @@ def main(argv=None, runner=None):
                     if args.repair:
                         repaired = watcher.repair(time.time(), runner)
                     if args.command == 'check-analyze' and args.dispatch:
-                        from agent_mail_router import Telegram
-                        ledger.dispatch_error(Telegram())
+                        ledger.dispatch_error(sibling_module('router').Telegram())
                     watcher.analyze_claimed(consumer, claimed)
                     watcher.publish(ledger)  # Only pending notes may advance.
                 delivery = deliver(watcher, consumer, args.dispatch)
@@ -568,8 +581,7 @@ def main(argv=None, runner=None):
                     if args.repair:
                         repair_result = watcher.repair(time.time(), runner)
                     if args.dispatch:
-                        from agent_mail_router import Telegram
-                        delivery = ledger.dispatch_error(Telegram())
+                        delivery = ledger.dispatch_error(sibling_module('router').Telegram())
                     else:
                         delivery = {'status': 'disabled'}
             else:

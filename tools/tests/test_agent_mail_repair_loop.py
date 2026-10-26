@@ -185,6 +185,14 @@ class RepairTests(WatchdogTests):
         self.assertEqual(out['llm_calls'], 0)
 
 
+class SiblingImportTests(unittest.TestCase):
+    def test_deployed_prefix_resolves_analyzer_and_router(self):
+        self.assertEqual(w.sibling_stem('agent_mail_watchdog.py', 'analyzer'), 'agent_mail_analyzer')
+        self.assertEqual(w.sibling_stem('syncopia_agent_mail_watchdog.py', 'analyzer'), 'syncopia_agent_mail_analyzer')
+        self.assertEqual(w.sibling_stem('syncopia_agent_mail_watchdog.py', 'router'), 'syncopia_agent_mail_router')
+        self.assertEqual(w.sibling_stem('agent_mail_watchdog.py', 'lifecycle'), 'agent_mail_lifecycle')
+
+
 class ExecutorBoundaryTests(unittest.TestCase):
     """The separate executor re-validates argv; a corrupt plan is not a command."""
 
