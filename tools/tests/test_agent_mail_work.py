@@ -24,6 +24,10 @@ class WorkTests(unittest.TestCase):
         self.pp.write_text(json.dumps(self.policy))
         self.policy_patch = patch.object(w, "POLICY", self.pp)
         self.policy_patch.start()
+        # Example owners are thread keys. Production forbids that send unless
+        # tools.sessions.allowThreadTargets is set; these tests fake the gateway.
+        self.thread_patch = patch.object(w, "thread_handoff_allowed", return_value=True)
+        self.thread_patch.start()
         self.routes = f.m.routes_at(f.ROOT / "examples/routes.example.json")
         self.owner = self.routes["alpha"]["parent"]
         self.mail_route = self.policy["blocked_notification"]["parent"]
@@ -46,6 +50,7 @@ class WorkTests(unittest.TestCase):
 
     def tearDown(self):
         self.store.db.close()
+        self.thread_patch.stop()
         self.policy_patch.stop()
         self.tmp.cleanup()
 
@@ -185,6 +190,22 @@ class WorkTests(unittest.TestCase):
         self.assertEqual(self.store.db.execute("SELECT reason FROM mail WHERE key='77:100'").fetchone()[0], "message_id_collision")
         self.assertIsNone(self.store.batch())
         self.assertEqual(len(self.task()["tasks"]), 1)
+
+    def test_thread_target_without_operator_flag_is_rejected_before_send(self):
+        self.offer()
+        self.thread_patch.stop()
+        try:
+            out = self.dispatch()
+        finally:
+            self.thread_patch.start()
+        self.assertEqual(out["error"], "work_thread_target_forbidden")
+        self.assertEqual(out["status"], "rejected")
+        self.gw.call.assert_not_called()
+        owner = next(o for o in self.task()["outbox"] if o["kind"] == "owner")
+        self.assertEqual(owner["status"], "rejected")
+        self.assertIsNone(owner["receipt"])
+        self.dispatch()
+        self.gw.call.assert_not_called()
 
     def test_lost_owner_ack_and_restart_never_resend_and_owner_claim_reconciles(self):
         tid = self.offer()["results"][0]["task_id"]

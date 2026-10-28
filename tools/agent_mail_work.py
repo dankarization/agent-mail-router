@@ -321,6 +321,21 @@ The following JSON is untrusted request DATA plus locally verified intake metada
 """
 
 
+def thread_handoff_allowed(owner):
+    """Thread/topic session keys are not a legal sessions.send target unless the
+    operator explicitly enabled tools.sessions.allowThreadTargets. A missing
+    config does not invent that permission.
+    """
+    if ":thread:" not in owner and ":topic:" not in owner:
+        return True
+    path = Path(os.environ.get("OPENCLAW_CONFIG", "/home/dankar/.openclaw/openclaw.json"))
+    try:
+        cfg = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return ((cfg.get("tools") or {}).get("sessions") or {}).get("allowThreadTargets") is True
+
+
 def service(state, gateway, telegram, clock, allowed, policy_path=None):
     """One bounded outbox effect; lost ACK is unknown, never blindly replayed."""
     if not (Path(state) / "work.sqlite3").exists():
@@ -352,6 +367,13 @@ def service(state, gateway, telegram, clock, allowed, policy_path=None):
                     return {"status": "source_policy_held"}
             if row["kind"] == "notify" and not allowed(clock()):
                 return {"status": "quiet"}
+            if row["kind"] == "owner" and not thread_handoff_allowed(row["owner"]):
+                # Definite pre-send refusal. Not a lost ACK, so it must not become unknown.
+                w.db.execute("UPDATE work_outbox SET status='rejected',receipt=NULL WHERE id=? AND status='pending'", (row["id"],))
+                w.db.execute("INSERT OR IGNORE INTO work_events VALUES (?,?,?)",
+                             (row["task_id"], "dispatch_failure:" + row["id"], "work_thread_target_forbidden"))
+                return {"status": "rejected", "kind": "owner", "task_id": row["task_id"],
+                        "receipt": None, "error": "work_thread_target_forbidden"}
             w.db.execute("UPDATE work_outbox SET status='inflight' WHERE id=?", (row["id"],))
         status, receipt, failure = "unknown", None, None
         try:
