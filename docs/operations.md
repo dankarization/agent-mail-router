@@ -178,3 +178,27 @@ Rollback code independently of state: retain ingress DB, lifecycle ledger, spool
 cursor, anchors and delivery receipts. Never overwrite a live ledger with an old
 snapshot or remove receipts to replay mail. Reverting Seen requires a separate
 exact-UID operator decision. No deployment rollback is performed by this repo.
+
+## Code Mode exec-result adapter
+
+`scripts/mail-trigger-result.js` is the result-validation fragment inserted after
+an existing trigger's `exec` call and before its `let event` JSON validation.
+It does not replace the command, trigger state, summarizer instructions, or models.
+Code Mode projects exec `details` directly: a completed command still requires
+an integer `exitCode` of zero. A textual JSON event without exit evidence is not
+success. Nonzero exit, explicit process failure, running, missing exit evidence,
+and overall/no-output timeout are distinct fail-closed outcomes. A timeout does
+not prove that ingress/outbox effects did not happen; reconcile durable state
+before any repeat. Do not reset cursor, unknown effects or delivery receipts.
+
+Run `node scripts/test-mail-trigger-result.mjs` for adapter regression coverage.
+Prepare a trigger-only scheduler patch with the original script hash and preserve
+its entire instruction suffix byte-for-byte; only the scheduler owner applies it.
+A direct shell tick is not a Code Mode execution proof, and an isolated headless
+Code Mode proof does not establish scheduled admission or cron deadline success.
+
+For observation without paid analysis, use the deployed watchdog `check` command,
+not `check-analyze`. Resolve `--scheduler-db` and `--store-key` from the actual
+cron row; the latter is a stored identity and need not name an existing JSON file.
+Prove deployed sibling imports and run `check` against scratch mail/lifecycle
+copies before preparing activation. Keep live repair/analysis admission unchanged.

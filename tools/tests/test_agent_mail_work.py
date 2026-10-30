@@ -194,8 +194,11 @@ class WorkTests(unittest.TestCase):
     def test_thread_target_without_operator_flag_is_rejected_before_send(self):
         self.offer()
         self.thread_patch.stop()
+        config = self.state / "openclaw-test.json"
+        config.write_text("{}")
         try:
-            out = self.dispatch()
+            with patch.dict(w.os.environ, {"OPENCLAW_CONFIG": str(config)}):
+                out = self.dispatch()
         finally:
             self.thread_patch.start()
         self.assertEqual(out["error"], "work_thread_target_forbidden")
