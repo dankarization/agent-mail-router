@@ -8,7 +8,7 @@
 По переданному main read-only результату существующее задание включено с периодом
 900000 мс, запускает isolated turn и `tick --effects` через 19-секундный exec;
 суммарный timeout turn — 720 секунд. Это факт, сообщённый main, а не повторное
-чтение production в этой ветке. Полученный от main read-only excerpt ревизии `sha256:Gl3yAqogw-YSTev0hkj5VIUBDcCjVc8HqgAe37TpSVY` содержит trigger до проверки batch, но не финальную сборку message и не код completion wrapper. Этот excerpt исполнен локально с fake exec: quiet, fired и неверный batch; adapter-фрагмент совпал с repository. Синтетический Python-тест использует `--trigger-state-json` и `--result-json`, проверяет 32-hex batch и непустые topics. Это не проверка отсутствующего wrapper, реального summarizer или полного payload.
+чтение production в этой ветке. Полученные от main read-only excerpts ревизии `sha256:Gl3yAqogw-YSTev0hkj5VIUBDcCjVc8HqgAe37TpSVY` содержат trigger до проверки batch, финальную сборку message и completion wrapper. Trigger excerpt проверен с fake exec (quiet, fired, неверный batch); финальная сборка отдельно проверена на synthetic event. Wrapper проверен отдельным процессом, заменён только путь router на тестовый stub: argv, Unicode/escaping, невалидный batch/JSON и exit code. Отдельный router contract тест проверяет `--trigger-state-json`, `--result-json`, 32-hex batch и непустые topics. Это проверки excerpts, не испытание реального scheduler, summarizer, wrapper с production router или сквозной production-связки.
 
 ```mermaid
 flowchart LR
@@ -91,6 +91,7 @@ MAIL_ROUTER_TEST_SCRATCH=/dev/shm PYTHONDONTWRITEBYTECODE=1 python3 scripts/chec
 MAIL_ROUTER_TEST_SCRATCH=/dev/shm PYTHONDONTWRITEBYTECODE=1 python3 scripts/check_delivery_process.py
 MAIL_ROUTER_TEST_SCRATCH=/dev/shm PYTHONDONTWRITEBYTECODE=1 python3 scripts/check_migration_contract.py
 node scripts/test-mail-trigger-result.mjs
+MAIL_ROUTER_TEST_SCRATCH=/dev/shm PYTHONDONTWRITEBYTECODE=1 python3 scripts/check_saved_completion_contract.py
 ```
 
 Первая команда проверяет manifest, import closure и весь offline suite под audit
@@ -101,8 +102,7 @@ synthetic `tick --effects` с fake snapshot и подтверждает soft tim
 отдельный process тест действительно ждёт 60 секунд между двумя synthetic tick,
 пока fake Gateway заблокирован, и проверяет singleton/overlap. Virtual schedule
 дополнительно моделирует skip; ни один тест не запускает реальный scheduler.
-Контрактный тест проверяет synthetic `fire`/`batch`, base64 completion и `NO_REPLY`, но не
-запускает реальный summarizer или его wrapper. Миграционный тест использует реальные
+Контрактный тест проверяет synthetic `fire`/`batch`, JSON completion, повтор base64 completion и `NO_REPLY`; отдельный process тест запускает excerpt wrapper со stub router. Они не запускают реальный summarizer или production wrapper в его окружении. Миграционный тест использует реальные
 исходники локального baseline `12005c6262d431a4c9bfc1a7b980707457b03506` через
 `git show` и только synthetic SQLite backup-копии трёх баз. Для него этот commit
 должен присутствовать в локальной Git history. Оригиналы synthetic DB хешируются

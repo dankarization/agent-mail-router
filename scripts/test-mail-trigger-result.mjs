@@ -25,3 +25,12 @@ for (const [value,expected] of [
  [null,/contract_missing/],
 ]) assert.throws(()=>parse(value),expected);
 console.log('20 adapter cases PASS (8 success envelopes, 12 fail-closed cases)');
+// Saved final assembly excerpt; synthetic instructions, no model or scheduler.
+const assemble = new Function('instructions','event','json',
+  'return json({fire: true, message: instructions + "\\nEVENT ROUTED_AGENT_MAIL\\n" + JSON.stringify(event.batch), state: event.state});');
+const validBatch={batch_id:'a'.repeat(32),topics:[{route_id:'synthetic',message:'ქართული "text"'}]};
+const assembled=assemble('synthetic instructions',{batch:validBatch,state:fired.state},x=>x);
+const parts=assembled.message.split('\nEVENT ROUTED_AGENT_MAIL\n');
+assert.equal(parts.length,2); assert.equal(parts[0],'synthetic instructions');
+assert.deepEqual(JSON.parse(parts[1]),validBatch); assert.deepEqual(assembled.state,fired.state); assert.equal(assembled.fire,true);
+console.log('saved final message assembly PASS (synthetic event)');
