@@ -1,4 +1,5 @@
 import json
+import io
 import os
 import sqlite3
 import sys
@@ -6,6 +7,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from contextlib import redirect_stdout
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
@@ -37,7 +39,9 @@ class WorkerTest(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.state = Path(self.tmp.name)
         db = sqlite3.connect(self.state / 'mail.sqlite3')
-        db.executescript('''CREATE TABLE summaries (id TEXT PRIMARY KEY,route TEXT,payload TEXT);
+        db.executescript('''CREATE TABLE meta (key TEXT PRIMARY KEY,value TEXT NOT NULL);
+          INSERT INTO meta VALUES ('context_delivery_owner', '"worker"');
+          CREATE TABLE summaries (id TEXT PRIMARY KEY,route TEXT,payload TEXT);
           CREATE TABLE effects (id TEXT PRIMARY KEY,summary_id TEXT,kind TEXT,target TEXT,status TEXT,receipt TEXT,error TEXT);''')
         summary = {'route_snapshot': {'parent': 'agent:main:main', 'title': 'Test'},
                    'summary': 'summary', 'details': 'details', 'next': 'next', 'sources': []}
@@ -130,6 +134,70 @@ class WorkerTest(unittest.TestCase):
         r1, r2 = w1.claim(), w2.claim()
         self.assertTrue(w1.intent(r1)); self.assertFalse(w2.intent(r2))
         w1.finish('a', 'x'); w1.close(); w2.close()
+
+    def test_legacy_dispatch_cannot_select_context_owned_by_worker(self):
+        store = mod.router.Store(self.state / 'mail.sqlite3', {})
+        try:
+            gateway, telegram = mock.Mock(), mock.Mock()
+            self.assertEqual(store.dispatch_one(gateway, telegram), {'status': 'quiet'})
+            gateway.validate.assert_not_called(); gateway.inject.assert_not_called(); gateway.find.assert_not_called()
+            self.assertEqual(self.rows()[0][1], 'pending')
+        finally:
+            store.db.close()
+
+    def test_worker_refuses_legacy_owner_before_recovery_or_send(self):
+        with sqlite3.connect(self.state / 'mail.sqlite3') as db:
+            db.execute("UPDATE meta SET value='\"legacy\"' WHERE key='context_delivery_owner'")
+        with self.assertRaisesRegex(mod.router.MailError, 'context_worker_not_owner'):
+            mod.run(self.state, self.gw, self.deadline, max_effects=1)
+        self.assertEqual(self.rows()[0][1], 'pending'); self.assertEqual(self.gw.sent, [])
+
+    def test_unavailable_route_uses_existing_fallback_without_sending_context(self):
+        self.gw.validate = mock.Mock(side_effect=mod.router.MailError('route_session_unavailable'))
+        general = {'fallback': True, 'parent': 'agent:main:general'}
+        w = mod.Worker(self.state, self.gw, self.deadline, routes_path=self.state / 'routes.json')
+        try:
+            with mock.patch.object(mod.router, 'routes_at', return_value={'general': general}):
+                self.assertEqual(w.deliver(), 'rerouted')
+            with sqlite3.connect(self.state / 'mail.sqlite3') as db:
+                self.assertEqual(db.execute("SELECT status FROM effects WHERE id='a'").fetchone()[0], 'unavailable')
+                self.assertEqual(db.execute("SELECT target,status FROM effects WHERE kind='notify'").fetchone(), ('agent:main:general', 'pending'))
+            self.assertEqual(self.gw.sent, [])
+        finally:
+            w.close()
+
+    def test_worker_unknown_is_not_legacy_reconciled_after_owner_switch(self):
+        self.gw.failure = True
+        self.assertEqual(mod.run(self.state, self.gw, self.deadline, max_effects=1), ['unknown'])
+        with sqlite3.connect(self.state / 'mail.sqlite3') as db:
+            db.execute("UPDATE meta SET value='\"legacy\"' WHERE key='context_delivery_owner'")
+            db.execute("UPDATE effects SET status='sent' WHERE id='b'")
+        store = mod.router.Store(self.state / 'mail.sqlite3', {})
+        try:
+            gateway = mock.Mock()
+            self.assertEqual(store.dispatch_one(gateway, mock.Mock()), {'status': 'quiet'})
+            gateway.find.assert_not_called()
+            self.assertEqual(self.rows()[0][1], 'unknown')
+        finally:
+            store.db.close()
+
+    def test_owner_switch_and_unknown_not_sent_refused(self):
+        store = mod.router.Store(self.state / 'mail.sqlite3', {})
+        store.db.close()
+        def cli(*args):
+            out = io.StringIO()
+            with mock.patch.object(mod.router, 'routes_at', return_value={}), redirect_stdout(out):
+                rc = mod.router.main(['--state-dir', str(self.state), *args])
+            return rc, json.loads(out.getvalue())
+        self.assertEqual(cli('context-owner', '--owner', 'legacy')[0], 0)
+        self.assertEqual(cli('context-owner', '--owner', 'worker')[0], 0)
+        self.gw.failure = True
+        self.assertEqual(mod.run(self.state, self.gw, self.deadline, max_effects=1), ['unknown'])
+        self.assertEqual(cli('context-owner', '--owner', 'legacy')[0], 0)
+        rc, output = cli('resolve', '--effect', 'a', '--receipt', 'operator', '--outcome', 'not-sent')
+        self.assertEqual(rc, 1)
+        self.assertEqual(output['error'], 'context_worker_uncertain_not_retryable')
+        self.assertEqual(self.rows()[0][1], 'unknown')
 
     def test_rpc_timeout_is_bounded(self):
         g = mod.BoundedGateway(time.monotonic() + 10, 3)

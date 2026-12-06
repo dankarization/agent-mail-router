@@ -36,8 +36,11 @@ for path in sorted((ROOT / "tools").rglob("*.py")):
             if head not in sys.stdlib_module_names and head not in local_modules:
                 raise AssertionError("Non-stdlib or missing local dependency: " + name)
 
-(ROOT / ".local").mkdir(exist_ok=True)
-with tempfile.TemporaryDirectory(prefix="mail-router-check-", dir=ROOT / ".local") as scratch:
+# Optional isolated scratch must already exist. Source, fixtures and manifest
+# remain rooted in this checkout; the audit guard allows only this new temp dir.
+scratch_parent = Path(os.environ.get("MAIL_ROUTER_TEST_SCRATCH", str(ROOT / ".local"))).resolve()
+scratch_parent.mkdir(exist_ok=True)
+with tempfile.TemporaryDirectory(prefix="mail-router-check-", dir=scratch_parent) as scratch:
     previous_temp = tempfile.tempdir
     tempfile.tempdir = scratch
     read_roots = [ROOT, Path(scratch), Path(sysconfig.get_path("stdlib")),

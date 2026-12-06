@@ -56,14 +56,34 @@ def child(state, connection, stage):
         connection.close()
 
 
+def blocked_tick(state, connection):
+    def fake_poll(cursor):
+        connection.send('poll_started')
+        connection.recv()
+        return {'status': 'ok', 'uidvalidity': '77', 'messages': [],
+                'next_cursor': cursor, 'has_more': False}
+    output = io.StringIO()
+    try:
+        with patch.object(worker.router, 'poll', side_effect=fake_poll), \
+                patch.object(worker.router, 'routes_at', return_value={}), redirect_stdout(output):
+            result = worker.router.main(['--state-dir', str(state), 'tick'])
+        connection.send((result, json.loads(output.getvalue())['status']))
+    finally:
+        connection.close()
+
+
 class ProcessChecks(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(dir=ROOT / '.local')
+        scratch = Path(os.environ.get('MAIL_ROUTER_TEST_SCRATCH', str(ROOT / '.local'))).resolve()
+        scratch.mkdir(exist_ok=True)
+        self.tmp = tempfile.TemporaryDirectory(prefix='mail-process-', dir=scratch)
         self.state = Path(self.tmp.name)
         db = worker.router.Store(self.state / 'mail.sqlite3', {})
         summary = {'route_snapshot': {'parent': 'agent:main:main', 'title': 'Test'},
                    'summary': 'summary', 'details': 'details', 'next': 'next', 'sources': []}
         db.bootstrap({'cursor': {'uidvalidity': '77', 'last_uid': 0}})
+        with db.db:
+            db.put('context_delivery_owner', 'worker')
         with db.db:
             db.db.execute('INSERT INTO summaries VALUES (?,?,?)', ('s', 'r', json.dumps(summary)))
             db.db.execute('INSERT INTO effects VALUES (?,?,?,?,?,NULL,NULL)', ('a', 's', 'context', 'agent:main:main', 'pending'))
@@ -98,6 +118,16 @@ class ProcessChecks(unittest.TestCase):
                 store.db.execute("INSERT INTO effects VALUES ('b','s','context','agent:main:main','pending',NULL,NULL)")
             with self.assertRaises(BlockingIOError):
                 worker.run(self.state, BlockingGateway(None), time.monotonic() + 60, max_effects=1)
+            # Legacy dispatch cannot take the second pending context either.
+            legacy_gateway, legacy_telegram = unittest.mock.Mock(), unittest.mock.Mock()
+            self.assertEqual(store.dispatch_one(legacy_gateway, legacy_telegram), {'status': 'quiet'})
+            legacy_gateway.inject.assert_not_called()
+            legacy_gateway.find.assert_not_called()
+            # Ownership cannot be transferred while this worker owns the RPC.
+            output = io.StringIO()
+            with patch.object(worker.router, 'routes_at', return_value={}), redirect_stdout(output):
+                self.assertEqual(worker.router.main(['--state-dir', str(self.state), 'context-owner', '--owner', 'legacy']), 1)
+            self.assertEqual(store.get('context_delivery_owner'), 'worker')
         finally:
             store.db.close()
         timings = []
@@ -120,6 +150,21 @@ class ProcessChecks(unittest.TestCase):
         self.assertTrue(self.connection.poll(90)); self.assertEqual(self.connection.recv(), ('result', ['sent']))
         self.process.join(90); self.assertEqual(self.process.exitcode, 0)
         self.assertEqual(self.rows(), [('a', 'sent', 'synthetic-receipt'), ('b', 'pending', None)])
+
+    def test_overlapping_ticks_do_not_poll_twice_or_advance_cursor(self):
+        self.connection, remote = mp.get_context('fork').Pipe()
+        self.process = mp.get_context('fork').Process(target=blocked_tick, args=(self.state, remote))
+        self.process.start(); remote.close()
+        self.assertTrue(self.connection.poll(30)); self.assertEqual(self.connection.recv(), 'poll_started')
+        output = io.StringIO()
+        with patch.object(worker.router, 'routes_at', return_value={}), \
+                patch.object(worker.router, 'poll', side_effect=AssertionError('overlap polled')), redirect_stdout(output):
+            self.assertEqual(worker.router.main(['--state-dir', str(self.state), 'tick']), 1)
+        with sqlite3.connect(self.state / 'mail.sqlite3') as db:
+            self.assertEqual(json.loads(db.execute("SELECT value FROM meta WHERE key='cursor'").fetchone()[0])['last_uid'], 0)
+        self.connection.send('continue')
+        self.assertTrue(self.connection.poll(30)); self.assertEqual(self.connection.recv(), (0, 'ok'))
+        self.process.join(30); self.assertEqual(self.process.exitcode, 0)
 
     def test_kill_before_intent_remains_pending(self):
         self.launch('pre_intent'); self.process.kill(); self.process.join(90)
