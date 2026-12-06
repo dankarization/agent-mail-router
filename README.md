@@ -99,5 +99,9 @@ and no blind resend. Paused tasks remain stopped. Proven absent/archived
 destinations may use one operator-configured general fallback; timeouts and
 incomplete listings do not establish absence.
 
-No scheduler definition, system service, SMTP sender, automation workflow,
-Gateway configuration, A2A rollout or other project's code is included.
+No active scheduler definition, system service, SMTP sender, automation workflow,
+Gateway configuration, A2A rollout or other project's code is included. The disabled
+[mail schedule fixture](examples/mail-schedule.example.json) is an illustration,
+not an installed schedule or a replacement for the existing trigger consumer.
+See [mail delivery integration](docs/mail-integration-status-ru.md) for test scope,
+operator prerequisites and rollback risks.

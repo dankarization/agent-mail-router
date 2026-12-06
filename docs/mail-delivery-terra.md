@@ -1,15 +1,20 @@
-# Context delivery worker (integration proposal; not deployed)
+# Mail delivery worker
 
-This worker services **context effects only** from the existing router database; notification and error delivery remain with their existing owners; a proven unavailable context uses the existing fallback routing logic. It does not poll mail, dispatch notifications, modify scheduling or start Gateway. It has not been checked against a live Gateway. In particular the history message shape inherited from `Gateway.find` is unverified: reconciliation is **disabled**, including the legacy flag: effect-only history markers cannot distinguish attempts after ABA. Do not enable it until attempt-bound markers and the deployed Gateway's actual history schema, identity and marker preservation are verified using safe fixtures. No relaxed matching or negative-history retry is allowed.
+See [русское описание lifecycle, границ и плана оператора](mail-integration-status-ru.md).
+This is an offline-tested candidate, not an activated scheduler or deployment.
 
-Integration proposal only, not production-ready: configure the durable `context_delivery_owner` under the coordinated `context-owner` command before supervising a separate process, e.g. `python3 tools/agent_mail_delivery_worker.py --state-dir <existing-state-dir> --budget 180 --rpc-timeout 30 --max-effects 20`, triggered after enqueue and/or by the owner's separately approved supervisor. Budget includes a hard SIGALRM bound; each Gateway subprocess and RPC are separately bounded. No changes to the router's tick alarm are needed. Exit 1 busy means another worker or the router currently holds a required lock; exit 124 means deadline, inspect status on a later invocation. Run under same Unix user and existing state directory. A provisioned existing `mail.sqlite3` schema is required. Do not run uncoordinated alternate senders that do not observe `runtime.lock` and effect state. No scheduling has been configured.
+The singleton worker owns context and notification effects only after explicit,
+serialized owner transfers. Claims carry unique per-attempt tokens; lost ACK and
+abandoned claims are retained unknown with durable provenance and no automatic
+replay. `--recover-only` performs recovery without transport. Proven unavailable
+routes use the existing fallback; incomplete validation never authorizes fallback.
+Gateway history reconciliation remains disabled until attempt-bound evidence and
+actual history shape are independently verified.
 
-A singleton `delivery-worker.lock` covers the worker lifetime; `runtime.lock` is held only for brief selection/intent and recovery, not Gateway RPC. An atomic database compare-and-set claims the pending effect with a durable worker-owned claim. Startup recovery converts only this worker's abandoned inflight claims to unknown. Router `Store` initialization excludes effects with worker claims from its legacy inflight recovery. A matching late positive acknowledgement is accepted from either inflight or unknown, never from a manually resolved terminal state. Unknown is never automatically resent. Automatic history reconciliation is disabled; unknown effects remain held for operator investigation. Bounded/partial absence is not proof of non-delivery. Manual resolution still needs operational coordination with an in-flight send: never mark not-sent while an RPC may still complete.
-
-Preflight failure is fail-closed and stops the run with the effect pending; only a proven `route_session_unavailable` invokes the existing fallback under runtime lock after a pending-identity recheck. Avoid simultaneously assigning the same work to a legacy dispatcher and another sender that bypasses the lock contract. Tables `delivery_worker_claims` and `delivery_worker_meta` are additive; rollback stops this worker and leaves them in place. Do not delete or reset unknown effects during rollback. Existing legacy dispatch can handle pending notifications but has its existing global lock/deadline limits; this change does not claim to fix those paths.
-
-Claim identity: a random per-intent token must still match on ACK. An additive SQLite trigger invalidates that token on any transition out of inflight/unknown, including unknown → pending → inflight, so a stale ACK cannot settle a later attempt. Queue owner must preserve this trigger/table and must not replace the effects table or bypass SQLite triggers. The trigger also invalidates a claim on manual resolution. Recovery abandons the token; an ACK from a dead/replaced owner is not accepted directly. These mechanisms do not make a manual not-sent decision safe while the prior transport may still run.
-
-Queue-owner integration requirements: define one owner for each effect kind; reserve `context` for this worker when active, leave `notify`/error/Seen/authorized-work on their respective existing service paths, and explicitly schedule or invoke every path after tick is split. Do not silently replace `tick --effects` with context-only work. All claimers must take `runtime.lock` while selecting/claiming, respect status compare-and-set, and never recycle unknown without evidence and quiescence. Other worker preflight failures remain pending and stop the current run. Any queue schema migration must preserve worker claim/trigger semantics. Integration and end-to-end liveness for these other paths remain unverified here.
-
-The worker-owned uncertain provenance table is retained across owner changes; legacy reconciliation and `resolve --outcome not-sent` cannot retry those effects. Owner selection does not protect against older binaries which ignore it. The other effect owners still run under legacy tick; the full lifecycle remains incomplete.
+When aux ownership is transferred, durable fair lanes separately service error
+outbox, exact-UID Seen, and authorized work. Per-effect process locks coordinate
+legacy entrypoints. A bounded wait for `runtime.lock` avoids synchronized minute
+polls starving worker claims. Do not mix old code with new owner/lock semantics.
+The disabled 60-second fixture is not an installed schedule: its intake result
+still requires the existing trigger/summarizer consumer. Preserve all pending and
+unknown states, and verify remote quiescence before any ownership/rollback change.

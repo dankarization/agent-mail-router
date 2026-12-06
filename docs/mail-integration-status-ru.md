@@ -1,69 +1,121 @@
-# Mail Terra: статус интеграции (не готово к включению)
+# Mail Terra: раздельный intake и доставка
 
-Это частичный кандидат: отдельный worker обслуживает context, а полный lifecycle
-notify/error/Seen/authorized-work не отделён от tick. Поэтому не следует включать
-worker или интервал в минуту в production. Scheduler и live-конфигурация не менялись.
+Это кандидат исходного кода, **не развёрнутая конфигурация**. Пример
+`examples/mail-schedule.example.json` выключен, scheduler не изменялся. Реальная
+задержка IMAP, Gateway history, интеграция с живым trigger и запуск у оператора
+не проверены. Код по умолчанию сохраняет владельца `legacy`.
 
 ```mermaid
 flowchart LR
-    IMAP[Синтетический / реальный IMAP] --> Tick[тик: runtime.lock]
-    Tick --> DB[(SQLite: cursor и эффекты)]
-    Tick --> Batch[batch для summarizer]
-    Tick --> Legacy[legacy notify / errors / Seen / work]
-    DB -->|owner=worker, token/CAS| CW[context worker: отдельный budget]
-    CW -->|только доказанная недоступность| Fallback[существующий fallback notify]
+  IMAP[IMAP: UIDVALIDITY + bounded UID window] --> Tick[отдельный tick: runtime.lock]
+  Tick --> DB[(SQLite: cursor + mail + batches)]
+  Tick -->|fire / batch| Consumer[существующий trigger и summarizer]
+  Consumer -->|complete| DB
+  DB --> Outbox[(effects + lifecycle + work)]
+  Outbox -->|owner worker| Worker[worker: singleton, отдельный budget]
+  Worker --> Context[context: token CAS]
+  Worker --> Notify[notify / fallback: token CAS]
+  Worker --> Errors[errors: error-delivery.lock]
+  Worker --> Seen[Seen: lock + UID/FLAGS proof]
+  Worker --> Work[authorized-work: work-delivery.lock]
 ```
 
-В базе `context_delivery_owner` по умолчанию `legacy`. Переключение тестовой базы
-`context-owner --owner worker` берёт сначала singleton lock worker, затем runtime
-lock и запрещает переход при незавершённых claims. В worker-режиме legacy tick и
-`dispatch` не выбирают context и не выполняют его history reconciliation; worker
-не выполняет claim в legacy-режиме. Это требует **одинаковой новой версии** всех
-процессов: старый бинарник не знает про owner. Даже после завершения worker RPC
-может иметь неопределённый исход на стороне Gateway.
+**Shell-таймер одного `tick` недостаточен**: уже существующий потребитель trigger
+должен обработать `fire`/`batch`, вызвать summarizer и передать результат в
+`complete`. Пример JSON — схема для согласования двух запусков, а не готовая
+инсталляция или доказательство того, что summarizer будет вызван.
 
-`Store.__init__` не меняет живой worker claim. При потере ACK/restart создаётся
-долговечная запись `delivery_worker_uncertain`: ни legacy history, ни команда
-`resolve --outcome not-sent` не возвращают такой эффект в повторную отправку.
-История worker отключена, поскольку имеющийся marker не различает попытки, а
-реальная schema Gateway не подтверждена. Положительный ACK принимается только
-при совпадении текущего token. Fallback возможен только при подтверждённой
-недоступности маршрута до intent; неполный ответ Gateway не является таким доказательством.
+## Владельцы и восстановление
+
+`context_delivery_owner`, `notify_delivery_owner`, `aux_delivery_owner` в SQLite
+по умолчанию `legacy`. Команды `context-owner`, `notify-owner`, `aux-owner`
+передают владение только при свободных singleton/runtime и effect locks. Порядок
+передачи: context → notify → aux; возврата — в обратном порядке. Смешивать старые
+бинарники, не знающие эти права и locks, с новой версией нельзя.
+
+В режиме worker legacy tick/dispatch не отправляет соответствующие context и
+notify, а tick не обслуживает worker-owned error/Seen/work. Worker выбирает по
+сохранённому кругу `delivery → errors → delivery → seen → delivery → work`;
+переход записывается **до** работы, поэтому крах не удаляет pending-задание.
+Это не обещание шестиминутной доставки: занятый или медленный worker пропускает
+запуски, а его общий budget — 180 секунд. Worker ждёт runtime lock до 35 секунд,
+чтобы одновременные минутные poll и worker не приводили к вечному `busy`. Один
+некорректный destination получает 60-секундный preflight backoff и alert; другие
+pending effects могут продолжать работу. Очереди Seen и work обходятся по кругу.
+
+Context и notify получают durable intent с уникальным token; ACK записывается по
+CAS и token. После crash/неизвестного результата worker-owned effect сохраняется
+в `delivery_worker_uncertain`, не пересылается и не возвращается в pending через
+`resolve --outcome not-sent`. При ошибке error-delivery lock даёт одному процессу
+право отправки; незавершённый intent восстанавливается как `unknown`, ручной
+`resolve-error --outcome not-sent` для unknown запрещён. Work использует отдельный
+lock; прерванный handoff становится `unknown`, задача — `handoff_unknown`.
+Все три auxiliary entrypoint проверяют владельца под своим lock; worker доказывает
+владение singleton через открытый lock-дескриптор, для Seen этот дескриптор
+наследуется дочерним процессом. Это механизм координации доверенных локальных
+процессов, не защита от произвольной записи тем же Unix-пользователем.
+При recovery worker создаёт deduplicated alert для своих unknown effects; очередь
+alert может быть обработана позднее в соответствующем lane. Seen сериализован, но
+безопасно повторяется только после повторной проверки
+UIDVALIDITY/точного UID/FLAGS: операция добавления `\\Seen` идемпотентна.
 
 ```mermaid
 stateDiagram-v2
-    [*] --> pending
-    pending --> inflight: intent и token
-    inflight --> sent: ACK того же token
-    inflight --> unknown: crash или неопределённый ACK
-    unknown --> sent: ручное положительное подтверждение
-    note right of unknown: Автоматического повтора нет
+  [*] --> pending
+  pending --> inflight: durable intent и token/эксклюзивный lock
+  inflight --> sent: положительный ACK владельца
+  inflight --> unknown: crash / отсутствие ACK
+  unknown --> sent: ручное положительное подтверждение
+  note right of unknown: Автоматической повторной отправки нет
 ```
 
-## Осталось до выпуска
+Gateway history reconciliation выключена: marker идентифицирует effect, а не
+попытку после ABA; actual schema ещё не подтверждена. Fallback разрешён лишь при
+доказанной недоступности route до intent и перепроверке pending identity. Quiet
+hours остаются 10:00–23:59 Asia/Tbilisi. Неполная history или отсутствие marker
+никогда не доказывает отсутствие отправки.
 
-- Выделить и проверить владельцев notify, error dispatch, Seen и authorized-work:
-  сейчас `tick --effects` может удерживать runtime lock во время сетевого вызова.
-  Переключение на intake-only tick без сервиса этих владельцев потеряет liveness.
-- Проверить границы crash и ABA для всех этих владельцев; процессные тесты ниже
-  покрывают только context, fake Gateway и synthetic tick.
-- Проверить задержку и overlap на реальном read-only источнике при отдельном
-  согласовании; тестовый overlap не подтверждает пригодность интервала 60 секунд.
-- Проверить миграцию, deploy и rollback на отдельной копии состояния до выпуска.
-
-## Оператор и проверка
-
-Развёртывание не разрешено и не предлагается. Откат будущей инсталляции должен
-сначала остановить старых и новых отправителей и установить quiescence транспорта,
-сохранить SQLite и таблицы claims/uncertain; `unknown` нельзя сбрасывать в pending.
-Само снятие process lock не доказывает отсутствия позднего выполнения RPC на Gateway.
-
-Изолированные локальные проверки без сети и production:
+## Проверки на изолированных данных
 
 ```sh
 MAIL_ROUTER_TEST_SCRATCH=/dev/shm PYTHONDONTWRITEBYTECODE=1 python3 scripts/check.py
 MAIL_ROUTER_TEST_SCRATCH=/dev/shm PYTHONDONTWRITEBYTECODE=1 python3 scripts/check_delivery_process.py
 ```
 
-Test scratch содержит только синтетические фикстуры и удаляется `TemporaryDirectory`;
-source, manifest и audit guard при этом остаются привязаны к текущему checkout.
+Первая команда проверяет manifest, import closure и весь offline suite под audit
+запретом сети/subprocess; вторая отдельно запускает процессы и fake transports с
+SIGKILL на границах. `/dev/shm` содержит только временные синтетические данные;
+source и manifest читаются из текущего checkout. Эти тесты не проверяют реальный
+IMAP/Gateway, фактическую длительность минутного job или внешний trigger.
+
+## План оператора — не выполнялся и требует отдельного разрешения
+
+1. Зафиксировать конкретный source/HEAD, версию всех процессов и mapping к service;
+   снять backup всех SQLite (включая WAL через SQLite backup API), spool, cursor и
+   receipts. Проверить integrity и восстановление на изолированной копии. Не
+   смешивать копию с доверенным writable store других задач.
+2. Остановить старые инициаторы и подтвердить завершение их процессов **и возможных
+   удалённых RPC**, разобрать `inflight`/`unknown`; process lock не является
+   доказательством удалённой quiescence. Не запускать новую версию рядом со старой.
+3. Для согласованных `STATE` и `ROUTES`, на подготовленной копии сначала проверить:
+
+   ```sh
+   python3 tools/agent_mail_router.py --state-dir "$STATE" --routes "$ROUTES" context-owner --owner worker
+   python3 tools/agent_mail_router.py --state-dir "$STATE" --routes "$ROUTES" notify-owner --owner worker
+   python3 tools/agent_mail_router.py --state-dir "$STATE" --routes "$ROUTES" aux-owner --owner worker
+   ```
+
+   Протестировать реальный consumer `fire`/`batch`, отдельный supervised worker,
+   quiet hours, alert и catch-up. Только затем оператор отдельно оценивает/включает
+   scheduler. Scheduler должен обеспечить `overlap=skip`, сохранить и обработать
+   tick result; worker с `status=busy` возвращает exit 1, это не доказательство
+   успеха доставки. Один пропущенный busy-run не доказывает потерю работы.
+4. Rollback: остановить новые инициаторы; подтвердить завершение RPC; сохранить
+   актуальные DB/claims/uncertain и receipts. Для брошенных worker claims с ещё
+   выбранным worker owner возможен **без отправки** `python3
+   tools/agent_mail_delivery_worker.py --state-dir "$STATE" --recover-only`.
+   Затем вернуть owners в порядке `aux-owner`, `notify-owner`, `context-owner` с
+   `--owner legacy`. Не сбрасывать `unknown` в `pending` и не откатывать код до
+   старого бинарника, пока его recovery/ownership семантика не проверена на копии.
+   Ошибки/work, оставшиеся `inflight` после SIGKILL, требуют recovery новой версией
+   под соответствующим lock и сверки состояния до возврата старого бинарника.

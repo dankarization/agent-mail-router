@@ -396,6 +396,7 @@ def main(argv=None):
             p.add_argument('--include-unknown', action='store_true')
         if cmd == 'seen':
             p.add_argument('--apply', action='store_true')
+            p.add_argument('--worker-lock-fd', type=int, help=argparse.SUPPRESS)
         if cmd == 'accept':
             p.add_argument('--result', type=Path, required=True)
         if cmd == 'read':
@@ -426,7 +427,12 @@ def main(argv=None):
             out = read_text(args.content_root, messages[0], args.part, args.offset, args.chars)
         elif args.command == 'seen':
             from agent_mail_seen import proof_for, apply_seen, SeenError
-            from agent_mail_lifecycle import Ledger
+            from agent_mail_lifecycle import Ledger, auxiliary_owner, owns_worker_lock
+            expected_owner = 'worker' if args.worker_lock_fd is not None else 'legacy'
+            # Reject accidental legacy/worker mismatch before credentials or IMAP.
+            # apply_seen repeats this check under its delivery lock.
+            if args.apply and (auxiliary_owner(args.state_dir) != expected_owner or (expected_owner == 'worker' and not owns_worker_lock(args.state_dir, args.worker_lock_fd))):
+                raise SeenError('seen_owner_mismatch')
             ledger = Ledger(args.state_dir)
             try:
                 out = []
@@ -444,7 +450,7 @@ def main(argv=None):
                             env = load_profile()
                             client = imaplib.IMAP4_SSL(env['AGENT_MAIL_HOST'], timeout=5, ssl_context=ssl.create_default_context())
                             check(client.login(ACCOUNT, env['AGENT_MAIL_PASS'])[0], 'login_failed')
-                        receipt = apply_seen(client, message, proof, ledger)
+                        receipt = apply_seen(client, message, proof, ledger, owner=expected_owner, worker_lock_fd=args.worker_lock_fd)
                         out.append({'key': message['key'], 'status': 'confirmed', 'proof': proof, 'receipt': receipt})
                     else:
                         out.append({'key': message['key'], 'status': 'eligible', 'proof': proof})

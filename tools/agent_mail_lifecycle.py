@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Mail-only durable read evidence, exact-UID Seen intents, and error outbox."""
 import hashlib
+import fcntl
+from contextlib import contextmanager
+from pathlib import Path
 import html
 import json
 import os
@@ -22,9 +25,74 @@ def fixed_code(value):
     return value if isinstance(value, str) and re.fullmatch(r'[a-z][a-z0-9_]{0,95}', value) else 'mail_operation_failed'
 
 
+@contextmanager
+def effect_lock(state, name):
+    """Process-wide singleton for legacy and worker owners of one effect path."""
+    with (Path(state) / (name + '.lock')).open('a') as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            yield
+        finally:
+            fcntl.flock(handle, fcntl.LOCK_UN)
+
+
+def owns_worker_lock(state, fd):
+    """Check the inherited descriptor refers to the currently held singleton.
+
+    A separate open must conflict, while flock on the inherited open file
+    description must succeed. This does not make local filesystem access a
+    security boundary; it fences accidental callers from a live worker.
+    """
+    if not isinstance(fd, int) or fd < 0:
+        return False
+    path = Path(state) / 'delivery-worker.lock'
+    try:
+        expected = path.stat()
+        current = os.fstat(fd)
+        if (expected.st_dev, expected.st_ino) != (current.st_dev, current.st_ino):
+            return False
+        flags = os.O_RDWR | getattr(os, 'O_NOFOLLOW', 0)
+        probe = os.open(path, flags)
+        try:
+            try:
+                fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                pass
+            else:
+                fcntl.flock(probe, fcntl.LOCK_UN)
+                return False
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return False
+            return True
+        finally:
+            os.close(probe)
+    except (OSError, ValueError):
+        return False
+
+
+def auxiliary_owner(state):
+    """Fail closed on malformed owner state; absent router DB means legacy."""
+    path = Path(state) / 'mail.sqlite3'
+    if not path.exists():
+        return 'legacy'
+    try:
+        db = sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True, timeout=1)
+        try:
+            row = db.execute("SELECT value FROM meta WHERE key='aux_delivery_owner'").fetchone()
+            owner = json.loads(row[0]) if row else 'legacy'
+        finally:
+            db.close()
+    except (sqlite3.Error, ValueError, TypeError):
+        return 'invalid'
+    return owner if owner in ('legacy', 'worker') else 'invalid'
+
+
 class Ledger:
     def __init__(self, state):
         state.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self.state = state
         self.db = sqlite3.connect(state / 'lifecycle.sqlite3', timeout=1)
         os.chmod(state / 'lifecycle.sqlite3', 0o600)
         self.db.row_factory = sqlite3.Row
@@ -127,7 +195,20 @@ class Ledger:
             self.db.execute('UPDATE seen SET status=?,receipt=?,error=? WHERE key=?',
                             (status, encoded(receipt) if receipt else None, error, key))
 
-    def dispatch_error(self, telegram, clock=None):
+    def dispatch_error(self, telegram, clock=None, owner='legacy', worker_lock_fd=None):
+        try:
+            with effect_lock(self.state, 'error-delivery'):
+                actual = auxiliary_owner(self.state)
+                if (actual != owner or owner not in ('legacy', 'worker')
+                        or (owner == 'worker' and not owns_worker_lock(self.state, worker_lock_fd))):
+                    return {'status': 'worker_owned' if actual == 'worker' else 'owner_mismatch'}
+                with self.db:
+                    self.db.execute("UPDATE errors SET status='unknown',delivery_error='interrupted_after_intent' WHERE status='inflight'")
+                return self._dispatch_error_owned(telegram, clock)
+        except BlockingIOError:
+            return {'status': 'busy'}
+
+    def _dispatch_error_owned(self, telegram, clock=None):
         now = clock() if clock else datetime.now(timezone.utc)
         if not 10 <= now.astimezone(ZoneInfo('Asia/Tbilisi')).hour < 24:
             return {'status': 'quiet'}

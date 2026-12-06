@@ -170,10 +170,14 @@ class State:
             CREATE TABLE IF NOT EXISTS work_outbox(
                 id TEXT PRIMARY KEY, task_id TEXT NOT NULL, kind TEXT NOT NULL, phase TEXT NOT NULL,
                 payload TEXT NOT NULL, status TEXT NOT NULL, receipt TEXT);
+            CREATE TABLE IF NOT EXISTS work_delivery_meta(key TEXT PRIMARY KEY, value INTEGER NOT NULL);
         """)
         if recover:
             with self.db:
                 self.db.execute("UPDATE work_outbox SET status='unknown' WHERE status='inflight'")
+                # Recovery cannot claim a handoff succeeded, but the task must
+                # no longer look like a fresh unsent task after a lost ACK.
+                self.db.execute("UPDATE work_tasks SET status='handoff_unknown' WHERE status='queued' AND id IN (SELECT task_id FROM work_outbox WHERE kind='owner' AND status='unknown')")
 
     def close(self):
         self.db.close()
@@ -336,7 +340,22 @@ def thread_handoff_allowed(owner):
     return ((cfg.get("tools") or {}).get("sessions") or {}).get("allowThreadTargets") is True
 
 
-def service(state, gateway, telegram, clock, allowed, policy_path=None):
+def service(state, gateway, telegram, clock, allowed, policy_path=None, owner='legacy', worker_lock_fd=None):
+    """A single owner recovers and services the work outbox at a time."""
+    from agent_mail_lifecycle import effect_lock, auxiliary_owner, owns_worker_lock
+    Path(state).mkdir(mode=0o700, parents=True, exist_ok=True)
+    try:
+        with effect_lock(state, 'work-delivery'):
+            actual = auxiliary_owner(state)
+            if (owner not in ('legacy', 'worker') or actual != owner
+                    or (owner == 'worker' and not owns_worker_lock(state, worker_lock_fd))):
+                return {'status': 'worker_owned' if actual == 'worker' else 'owner_mismatch'}
+            return _service_owned(state, gateway, telegram, clock, allowed, policy_path)
+    except BlockingIOError:
+        return {'status': 'busy'}
+
+
+def _service_owned(state, gateway, telegram, clock, allowed, policy_path=None):
     """One bounded outbox effect; lost ACK is unknown, never blindly replayed."""
     if not (Path(state) / "work.sqlite3").exists():
         return {"status": "empty"}
@@ -350,9 +369,13 @@ def service(state, gateway, telegram, clock, allowed, policy_path=None):
                      encoded({"detail": "Receipt передачи MAIN не подтверждён. Автоповтора нет; требуется сверка существующей задачи."}), "pending"))
         with w.db:
             w.db.execute("BEGIN IMMEDIATE")
-            row = w.db.execute("SELECT o.*,t.owner,t.policy,t.mail_key,t.evidence,t.status AS task_status FROM work_outbox o JOIN work_tasks t ON t.id=o.task_id WHERE o.status='pending' ORDER BY o.rowid LIMIT 1").fetchone()
+            cursor_row = w.db.execute("SELECT value FROM work_delivery_meta WHERE key='cursor'").fetchone()
+            cursor = cursor_row[0] if cursor_row else 0
+            select = "SELECT o.rowid AS work_rowid,o.*,t.owner,t.policy,t.mail_key,t.evidence,t.status AS task_status FROM work_outbox o JOIN work_tasks t ON t.id=o.task_id WHERE o.status='pending' AND o.rowid>? ORDER BY o.rowid LIMIT 1"
+            row = w.db.execute(select, (cursor,)).fetchone() or w.db.execute(select, (0,)).fetchone()
             if not row:
                 return {"status": "empty"}
+            w.db.execute("INSERT INTO work_delivery_meta VALUES ('cursor',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (row['work_rowid'],))
             if json.loads(row["policy"]) != p:
                 return {"status": "policy_changed"}
             target = json.loads(row["evidence"]).get("target")
@@ -453,6 +476,14 @@ def main(argv=None):
             from agent_mail_router import Gateway, Telegram, utcnow, day
             with (args.state_dir / "runtime.lock").open("a") as lock:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                # Legacy direct dispatch must not block intake when a separate
+                # worker owns work delivery.
+                mail_path = args.state_dir / 'mail.sqlite3'
+                if mail_path.exists():
+                    with closing(ro(mail_path)) as mail:
+                        row = mail.execute("SELECT value FROM meta WHERE key='aux_delivery_owner'").fetchone()
+                        if row and json.loads(row['value']) != 'legacy':
+                            raise ValueError('work_worker_owned')
                 out = service(args.state_dir, Gateway(time.monotonic() + 8), Telegram(), utcnow, day, args.policy)
         elif args.command == "offer":
             out = offer(args.state_dir, args.content_root, args.batch, json.loads(args.decisions_json), args.policy)

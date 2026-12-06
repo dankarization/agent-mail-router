@@ -97,6 +97,42 @@ class WorkTests(unittest.TestCase):
         state.close()
         return out
 
+    def test_service_refuses_legacy_caller_when_worker_owns_aux(self):
+        self.offer()
+        with self.store.db:
+            self.store.put('aux_delivery_owner', 'worker')
+        self.assertEqual(self.dispatch()['status'], 'worker_owned')
+        self.assertEqual(w.service(self.state, self.gw, self.tg, lambda: f.DAY, f.m.day, self.pp, owner='worker')['status'], 'worker_owned')
+        self.gw.call.assert_not_called(); self.tg.send.assert_not_called()
+
+    def test_direct_dispatch_refuses_worker_aux_owner_before_service(self):
+        with self.store.db:
+            self.store.put('aux_delivery_owner', 'worker')
+        output = io.StringIO()
+        with patch.object(w, 'service') as service, redirect_stdout(output):
+            rc = w.main(['--state-dir', str(self.state), '--policy', str(self.pp), 'dispatch'])
+        self.assertEqual(rc, 1)
+        self.assertEqual(json.loads(output.getvalue())['error'], 'work_intake_rejected')
+        service.assert_not_called()
+
+    def test_policy_held_work_does_not_starve_other_pending_task(self):
+        self.offer()
+        state = w.State(self.state)
+        try:
+            with state.db:
+                row = state.db.execute('SELECT * FROM work_tasks').fetchone()
+                columns = [description[1] for description in state.db.execute('PRAGMA table_info(work_tasks)')]
+                values = dict(zip(columns, row))
+                values.update(id='synthetic-second', mail_key='synthetic-key', identity='synthetic-identity', body_digest='synthetic-body')
+                state.db.execute('INSERT INTO work_tasks VALUES (' + ','.join('?' for _ in columns) + ')', tuple(values[c] for c in columns))
+                state.db.execute("UPDATE work_tasks SET policy='{}' WHERE id=?", (row['id'],))
+                state.db.execute("INSERT INTO work_outbox VALUES (?,?,?,?,?,?,NULL)", ('synthetic-notify', 'synthetic-second', 'notify', 'started', json.dumps({'detail': 'synthetic'}), 'pending'))
+        finally:
+            state.close()
+        self.assertEqual(self.dispatch()['status'], 'policy_changed')
+        self.assertEqual(self.dispatch()['status'], 'sent')
+        self.tg.send.assert_called_once()
+
     def test_natural_batch_full_reads_admit_once_owner_and_lifecycle_notifications(self):
         capability = self.batch["topics"][0]["messages"][0]["authorized_work"]
         self.assertFalse(capability["authentication_verified"])

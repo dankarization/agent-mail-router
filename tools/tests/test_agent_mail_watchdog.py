@@ -30,6 +30,8 @@ class WatchdogTests(unittest.TestCase):
             db.execute('INSERT INTO cron_jobs VALUES (?,?,?,?,?)', ('job', 'store', 1,
                        json.dumps({'schedule': {'everyMs': 900000}, 'payload': 'PRIVATE_BODY'}), '{}'))
         with sqlite3.connect(self.state / 'mail.sqlite3') as db:
+            # Real router DB always has meta; the empty table means legacy owner.
+            db.execute('CREATE TABLE meta(key TEXT PRIMARY KEY,value TEXT NOT NULL)')
             db.execute("CREATE TABLE effects(id TEXT,kind TEXT,status TEXT,target TEXT,receipt TEXT,summary_id TEXT DEFAULT 'summary')")
             db.execute('CREATE TABLE batches(id TEXT,result TEXT)')
             db.execute('CREATE TABLE mail(payload TEXT)')
