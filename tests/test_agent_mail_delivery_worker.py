@@ -85,6 +85,18 @@ class WorkerTest(unittest.TestCase):
         w.finish('a', 'stale-ack'); w.close()
         self.assertEqual(self.rows()[0][1:], ('inflight', None))
 
+    def test_router_store_open_preserves_live_worker_claim(self):
+        w = self.worker(); row = w.claim(); self.assertTrue(w.intent(row))
+        store = mod.router.Store(self.state / 'mail.sqlite3', {})
+        try:
+            self.assertEqual(self.rows()[0][1], 'inflight')
+            self.assertEqual(store.db.execute(
+                "SELECT token FROM delivery_worker_claims WHERE effect_id='a'").fetchone()[0], w.tokens['a'])
+            w.finish('a', 'ack')
+            self.assertEqual(self.rows()[0][1:], ('sent', 'ack'))
+        finally:
+            store.db.close(); w.close()
+
     def test_legacy_reset_during_send_late_ack(self):
         w = self.worker(); row = w.claim(); self.assertTrue(w.intent(row))
         with sqlite3.connect(self.state / 'mail.sqlite3') as db:
@@ -92,12 +104,12 @@ class WorkerTest(unittest.TestCase):
         w.finish('a', 'ack'); w.close()
         self.assertEqual(self.rows()[0][1:], ('sent','ack'))
 
-    def test_fair_reconciliation_and_no_negative_receipt(self):
+    def test_ambiguous_history_reconciliation_is_disabled(self):
         with sqlite3.connect(self.state / 'mail.sqlite3') as db:
             db.execute("UPDATE effects SET status='unknown'")
         w = self.worker()
-        self.assertEqual([w.reconcile(), w.reconcile(), w.reconcile()], ['unknown'] * 3)
-        self.assertEqual(self.gw.finds, ['MAIL-a','MAIL-b','MAIL-a'])
+        self.assertEqual([w.reconcile(), w.reconcile(), w.reconcile()], ['disabled'] * 3)
+        self.assertEqual(self.gw.finds, [])
         self.assertEqual([x[1] for x in self.rows()], ['unknown','unknown'])
         w.close()
 

@@ -13,8 +13,9 @@ flowchart LR
     Worker[экспериментальный context worker] -. не включать .-> DB
 ```
 
-`Store.__init__` меняет все `inflight` в `unknown`, даже если другой процесс
-продолжает Gateway RPC. Сам токен в worker не защищает от независимого старого
+`Store.__init__` больше не меняет `inflight` в `unknown`, если существует
+worker claim; отдельный owner восстанавливает свой claim под singleton lock.
+Это не завершает интеграцию: токен в worker не защищает от независимого старого
 отправителя. Прямой `dispatch` и `tick --effects` пока выбирают context наряду
 с notify. Ручной `not-sent` при ещё исполняющемся RPC может вызвать дубликат.
 До доказанной остановки прежнего транспорта неизвестный исход не повторяется.
@@ -33,8 +34,9 @@ stateDiagram-v2
 
 1. Единые owner/fencing и CAS для каждого context claim, recovery только после
    доказательства отсутствия владельца; учесть `Store.__init__`, старый `dispatch`,
-   ABA и запоздавший ACK. History с непроверенной формой не использовать как
-   доказательство; отсутствие маркера не является доказательством отсутствия.
+   ABA и запоздавший ACK. История в worker отключена: маркер идентифицирует
+   effect, но не попытку; schema Gateway не проверена. Отсутствие маркера не
+   является доказательством отсутствия отправки.
 2. Явно сохранить владельцев notify, fallback, error dispatch, Seen и
    authorized-work; доказать их liveness после разделения. Поллинг не должен
    ждать сетевой доставки под общим lock.
@@ -48,7 +50,8 @@ stateDiagram-v2
 
 Этот кандидат не является инструкцией к развёртыванию: scheduler, config,
 credentials и production не изменялись. Для локальной проверки использовать
-`PYTHONDONTWRITEBYTECODE=1 python3 scripts/check.py`; отдельные новые тесты —
+`PYTHONDONTWRITEBYTECODE=1 python3 scripts/check.py`; процессные проверки —
+`PYTHONDONTWRITEBYTECODE=1 python3 scripts/check_delivery_process.py`; отдельные новые тесты —
 `MAIL_ROUTER_CONFIG="$PWD/examples/settings.example.json" PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -p 'test_agent_mail_*.py' -v`.
 При будущем отключении worker сначала доказать завершение его процесса и всех
 возможных RPC, сохранить SQLite, журнал claims и состояния `unknown`; не сбрасывать

@@ -284,6 +284,12 @@ class Store:
             CREATE TABLE IF NOT EXISTS delivery_fallbacks (
                 summary_id TEXT PRIMARY KEY, route_json TEXT NOT NULL,
                 unavailable_json TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS delivery_worker_claims (
+                effect_id TEXT PRIMARY KEY, token TEXT NOT NULL);
+            CREATE TRIGGER IF NOT EXISTS delivery_worker_invalidate_claim
+                AFTER UPDATE OF status ON effects
+                WHEN NEW.status NOT IN ('inflight','unknown')
+                BEGIN DELETE FROM delivery_worker_claims WHERE effect_id=NEW.id; END;
         """)
         self.routes = routes
         with self.db:
@@ -292,7 +298,11 @@ class Store:
                     if ids(mid) != [mid]:
                         raise MailError("anchor_invalid")
                     self.db.execute("INSERT OR IGNORE INTO anchors VALUES (?,?)", (mid, r["id"]))
-            self.db.execute("UPDATE effects SET status='unknown',error='interrupted_after_intent' WHERE status='inflight'")
+            # Worker-owned claims may still be running outside runtime.lock. Only
+            # their singleton owner may recover them after acquiring its lock.
+            self.db.execute("UPDATE effects SET status='unknown',error='interrupted_after_intent' "
+                            "WHERE status='inflight' AND NOT EXISTS "
+                            "(SELECT 1 FROM delivery_worker_claims c WHERE c.effect_id=effects.id)")
 
     def get(self, key, default=None):
         row = self.db.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
@@ -604,7 +614,7 @@ class Store:
         row = self.db.execute("SELECT e.* FROM effects e JOIN summaries s ON s.id=e.summary_id WHERE e.status='pending' AND (e.kind='context' OR ?=1) ORDER BY s.rowid,CASE e.kind WHEN 'context' THEN 0 ELSE 1 END,e.rowid LIMIT 1",
                               (int(day(clock())),)).fetchone()
         if not row:
-            uncertain = self.db.execute("SELECT * FROM effects WHERE status='unknown' AND kind='context' ORDER BY rowid LIMIT 1").fetchone()
+            uncertain = self.db.execute("SELECT * FROM effects WHERE status='unknown' AND kind='context' AND NOT EXISTS (SELECT 1 FROM delivery_worker_claims c WHERE c.effect_id=effects.id) ORDER BY rowid LIMIT 1").fetchone()
             if uncertain:
                 receipt = gateway.find(uncertain["target"], "MAIL-" + uncertain["id"])
                 if receipt:
@@ -842,7 +852,7 @@ def main(argv=None):
                 if not args.receipt.strip() or len(args.receipt) > 300:
                     raise MailError("receipt_required")
                 with store.db:
-                    count = store.db.execute("UPDATE effects SET status=?,receipt=?,error=NULL WHERE id=? AND status IN ('unknown','rejected')",
+                    count = store.db.execute("UPDATE effects SET status=?,receipt=?,error=NULL WHERE id=? AND status IN ('unknown','rejected') AND NOT EXISTS (SELECT 1 FROM delivery_worker_claims c WHERE c.effect_id=effects.id)",
                                              ("sent" if args.outcome == "sent" else "pending", args.receipt, args.effect)).rowcount
                     if count != 1:
                         raise MailError("effect_not_resolvable")

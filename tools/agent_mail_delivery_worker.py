@@ -89,27 +89,11 @@ class Worker:
             self.db.execute('DELETE FROM delivery_worker_claims WHERE effect_id=? AND token=?', (effect_id, self.tokens.pop(effect_id, None)))
 
     def reconcile(self):
-        if not self.reconcile_enabled:
-            return 'disabled'
-        with self.db:
-            cursor = self.db.execute("SELECT value FROM delivery_worker_meta WHERE key='cursor'").fetchone()
-            cursor = cursor[0] if cursor else 0
-            row = self.db.execute("SELECT rowid,* FROM effects WHERE status='unknown' AND kind='context' AND rowid>? ORDER BY rowid LIMIT 1", (cursor,)).fetchone()
-            if not row:
-                row = self.db.execute("SELECT rowid,* FROM effects WHERE status='unknown' AND kind='context' ORDER BY rowid LIMIT 1").fetchone()
-            if not row:
-                return 'quiet'
-            # Advance before RPC, including failures or process interruption.
-            self.db.execute("INSERT INTO delivery_worker_meta VALUES ('cursor',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (row['rowid'],))
-        try:
-            receipt = self.gateway.find(row['target'], 'MAIL-' + row['id'])
-        except Exception:
-            return 'unknown'
-        if isinstance(receipt, str) and receipt.strip():
-            with self.db:
-                self.db.execute("UPDATE effects SET status='sent',receipt=?,error=NULL WHERE id=? AND status='unknown'", (receipt, row['id']))
-            return 'reconciled'
-        return 'unknown'
+        # Legacy history markers identify effects, not attempts. After an
+        # unknown -> pending -> unknown ABA, a receipt for an earlier attempt
+        # cannot prove the current one. Fail closed until attempt-bound markers
+        # and the actual Gateway history contract have both been verified.
+        return 'disabled'
 
     def deliver(self):
         row = self.claim()
@@ -173,6 +157,8 @@ def main():
     parser.add_argument('--max-effects', type=int, default=20, choices=range(1, 101), metavar='1..100')
     parser.add_argument('--enable-history-reconciliation', action='store_true')
     args = parser.parse_args()
+    if args.enable_history_reconciliation:
+        parser.error('history reconciliation is disabled: receipt markers are not attempt-bound')
     os.umask(0o077)
     deadline = time.monotonic() + args.budget
     def expire(*_):
