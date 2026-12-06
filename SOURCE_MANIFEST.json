@@ -35,8 +35,8 @@
     },
     {
       "path": "docs/mail-integration-status-ru.md",
-      "bytes": 12855,
-      "sha256": "aaf38f9ccca0bffa16a1f0f461384854a84cd7b79420e5886362eba2ab468918"
+      "bytes": 13370,
+      "sha256": "bf1839307059fbe81b7756204c61f8092ab546577de5c552dd6c713a94d4f062"
     },
     {
       "path": "docs/mail-poll-terra.md",
@@ -130,8 +130,8 @@
     },
     {
       "path": "tests/test_agent_mail_trigger_contract.py",
-      "bytes": 4911,
-      "sha256": "f3277f8297c9286e10c0285f6129e4a40aa8833572193f4085781358fc81b8f1"
+      "bytes": 5281,
+      "sha256": "84053a0f09ee58b087e3e000ef46896ba6f04c49eaac112d1977ee2890fe60b0"
     },
     {
       "path": "tools/agent_mail_analyzer.py",

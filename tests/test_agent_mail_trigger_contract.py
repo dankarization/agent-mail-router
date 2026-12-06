@@ -55,6 +55,8 @@ class TriggerContractTest(unittest.TestCase):
         rc, event = self.cli('tick', '--effects', snapshot=fixtures.snap([], 1))
         self.assertEqual(rc, 0)
         self.assertIs(event['fire'], True)
+        self.assertRegex(event['batch']['batch_id'], r'^[a-f0-9]{32}$')
+        self.assertGreater(len(event['batch']['topics']), 0)
         self.assertEqual(event['state']['cursor']['last_uid'], 1)
         self.assertEqual(f.db.db.execute('SELECT count(*) FROM mail').fetchone()[0], 1)
         f.gw.inject.assert_not_called(); f.tg.send.assert_not_called()
@@ -62,9 +64,11 @@ class TriggerContractTest(unittest.TestCase):
     def test_effects_tick_fired_batch_completion_retry_and_quiet(self):
         f = self.fixture
         message = fixtures.msg(1, reply='<alpha@test.local>')
-        rc, event = self.cli('tick', '--effects', snapshot=fixtures.snap([message]))
+        rc, event = self.cli('tick', '--effects', '--trigger-state-json', json.dumps({}), snapshot=fixtures.snap([message]))
         self.assertEqual(rc, 0)
         self.assertIs(event['fire'], True)
+        self.assertRegex(event['batch']['batch_id'], r'^[a-f0-9]{32}$')
+        self.assertGreater(len(event['batch']['topics']), 0)
         self.assertEqual(event['state']['cursor']['last_uid'], 1)
         self.assertEqual(event['batch']['topics'][0]['route_id'], 'alpha')
         self.assertEqual(event['dispatch'], [{'status': 'quiet'}])
@@ -73,7 +77,7 @@ class TriggerContractTest(unittest.TestCase):
         # Stand-in for summarizer output; this is not an actual model or wrapper.
         result = [fixtures.result('alpha')]
         encoded = base64.b64encode(json.dumps(result).encode()).decode()
-        rc, stored = self.cli('complete', '--batch', event['batch']['batch_id'], '--result-b64', encoded)
+        rc, stored = self.cli('complete', '--batch', event['batch']['batch_id'], '--result-json', json.dumps(result))
         self.assertEqual(rc, 0)
         self.assertEqual((stored['status'], stored['completion_status'], stored['terminal'], stored['next_action']),
                          ('stored', 'stored', True, 'NO_REPLY'))
@@ -85,7 +89,7 @@ class TriggerContractTest(unittest.TestCase):
         with patch.object(self.router, 'Telegram', return_value=f.tg), patch.object(self.router, 'day', return_value=True):
             self.assertTrue(all(x == 'sent' for x in worker.run(Path(f.tmp.name), f.gw, time.monotonic() + 30, max_effects=effects_before)))
         self.assertEqual(f.tg.send.call_count, 1)
-        rc, quiet = self.cli('tick', '--effects', snapshot=fixtures.snap([], 1))
+        rc, quiet = self.cli('tick', '--effects', '--trigger-state-json', json.dumps(event['state']), snapshot=fixtures.snap([], 1))
         self.assertEqual(rc, 0); self.assertIs(quiet['fire'], False)
         self.assertEqual(quiet['state']['cursor']['last_uid'], 1)
 

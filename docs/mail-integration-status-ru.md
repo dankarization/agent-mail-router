@@ -8,8 +8,7 @@
 По переданному main read-only результату существующее задание включено с периодом
 900000 мс, запускает isolated turn и `tick --effects` через 19-секундный exec;
 суммарный timeout turn — 720 секунд. Это факт, сообщённый main, а не повторное
-чтение production в этой ветке. Точный payload/completion wrapper в репозитории
-отсутствует; его нельзя считать проверенным по синтетическому тесту.
+чтение production в этой ветке. Полученный от main read-only excerpt ревизии `sha256:Gl3yAqogw-YSTev0hkj5VIUBDcCjVc8HqgAe37TpSVY` содержит trigger до проверки batch, но не финальную сборку message и не код completion wrapper. Этот excerpt исполнен локально с fake exec: quiet, fired и неверный batch; adapter-фрагмент совпал с repository. Синтетический Python-тест использует `--trigger-state-json` и `--result-json`, проверяет 32-hex batch и непустые topics. Это не проверка отсутствующего wrapper, реального summarizer или полного payload.
 
 ```mermaid
 flowchart LR
