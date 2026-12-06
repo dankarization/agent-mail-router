@@ -201,11 +201,14 @@ class WorkerTest(unittest.TestCase):
         self.assertEqual(cli('context-owner', '--owner', 'worker')[0], 0)
         self.gw.failure = True
         self.assertEqual(mod.run(self.state, self.gw, self.deadline, max_effects=1), ['unknown'])
-        self.assertEqual(cli('context-owner', '--owner', 'legacy')[0], 0)
+        rc, output = cli('context-owner', '--owner', 'legacy')
+        self.assertEqual((rc, output['error']), (1, 'worker_uncertain_blocks_legacy'))
         rc, output = cli('resolve', '--effect', 'a', '--receipt', 'operator', '--outcome', 'not-sent')
         self.assertEqual(rc, 1)
         self.assertEqual(output['error'], 'context_worker_uncertain_not_retryable')
         self.assertEqual(self.rows()[0][1], 'unknown')
+        self.assertEqual(cli('resolve', '--effect', 'a', '--receipt', 'positive-proof', '--outcome', 'sent')[0], 0)
+        self.assertEqual(cli('context-owner', '--owner', 'legacy')[0], 0)
 
     def test_notify_worker_excludes_legacy_and_sends_once_in_window(self):
         with sqlite3.connect(self.state / 'mail.sqlite3') as db:

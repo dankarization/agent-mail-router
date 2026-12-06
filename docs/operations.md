@@ -79,8 +79,11 @@ reported in `dispatch`, with top-level `status=degraded` (exit 0). The admitted
 `fire`, `batch` and authoritative `state.cursor` are still returned; callers must
 process them even when delivery is degraded. This is not a successful-delivery
 claim. Polling, storage, deadline and unexpected runtime failures remain errors.
-Gateway calls retain a 7-second RPC ceiling and 10-second process ceiling.
-After polling, tick shares its remaining budget with routing delivery until
+In the fully worker-owned mode, tick uses a 16-second internal alarm to leave a
+margin before the existing reported 19-second exec boundary; this does not prove
+cold-start, cleanup or real network latency. The following 27-second budget
+and delivery behavior describe legacy mode. Gateway calls there retain a 7-second
+RPC ceiling and 10-second process ceiling. After polling, tick shares its remaining budget with routing delivery until
 second 25, leaving two seconds before the unchanged 27-second alarm. Validation
 gets at most half the remaining budget so the delivery call has time left;
 process/RPC timeouts are shortened accordingly. Budget exhaustion before intent

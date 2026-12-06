@@ -5,6 +5,12 @@
 задержка IMAP, Gateway history, интеграция с живым trigger и запуск у оператора
 не проверены. Код по умолчанию сохраняет владельца `legacy`.
 
+По переданному main read-only результату существующее задание включено с периодом
+900000 мс, запускает isolated turn и `tick --effects` через 19-секундный exec;
+суммарный timeout turn — 720 секунд. Это факт, сообщённый main, а не повторное
+чтение production в этой ветке. Точный payload/completion wrapper в репозитории
+отсутствует; его нельзя считать проверенным по синтетическому тесту.
+
 ```mermaid
 flowchart LR
   IMAP[IMAP: UIDVALIDITY + bounded UID window] --> Tick[отдельный tick: runtime.lock]
@@ -38,7 +44,11 @@ notify, а tick не обслуживает worker-owned error/Seen/work. Worker
 сохранённому кругу `delivery → errors → delivery → seen → delivery → work`;
 переход записывается **до** работы, поэтому крах не удаляет pending-задание.
 Это не обещание шестиминутной доставки: занятый или медленный worker пропускает
-запуски, а его общий budget — 180 секунд. Worker ждёт runtime lock до 35 секунд,
+запуски, а его общий budget — 180 секунд. При всех трёх worker owners `tick`
+имеет внутренний 16-секундный runtime alarm с запасом до существующего 19-секундного
+exec; legacy tick сохраняет прежний budget. Это не гарантия внешнего cutoff при
+неизмеренных import/startup, медленном storage или очистке после сигнала.
+Worker ждёт runtime lock до 35 секунд,
 чтобы одновременные минутные poll и worker не приводили к вечному `busy`. Один
 некорректный destination получает 60-секундный preflight backoff и alert; другие
 pending effects могут продолжать работу. Очереди Seen и work обходятся по кругу.
@@ -80,13 +90,25 @@ hours остаются 10:00–23:59 Asia/Tbilisi. Неполная history ил
 ```sh
 MAIL_ROUTER_TEST_SCRATCH=/dev/shm PYTHONDONTWRITEBYTECODE=1 python3 scripts/check.py
 MAIL_ROUTER_TEST_SCRATCH=/dev/shm PYTHONDONTWRITEBYTECODE=1 python3 scripts/check_delivery_process.py
+MAIL_ROUTER_TEST_SCRATCH=/dev/shm PYTHONDONTWRITEBYTECODE=1 python3 scripts/check_migration_contract.py
+node scripts/test-mail-trigger-result.mjs
 ```
 
 Первая команда проверяет manifest, import closure и весь offline suite под audit
 запретом сети/subprocess; вторая отдельно запускает процессы и fake transports с
 SIGKILL на границах. `/dev/shm` содержит только временные синтетические данные;
-source и manifest читаются из текущего checkout. Эти тесты не проверяют реальный
-IMAP/Gateway, фактическую длительность минутного job или внешний trigger.
+source и manifest читаются из текущего checkout. Process тест запускает cold
+synthetic `tick --effects` с fake snapshot и подтверждает soft timeout и reaping;
+отдельный process тест действительно ждёт 60 секунд между двумя synthetic tick,
+пока fake Gateway заблокирован, и проверяет singleton/overlap. Virtual schedule
+дополнительно моделирует skip; ни один тест не запускает реальный scheduler.
+Контрактный тест проверяет synthetic `fire`/`batch`, base64 completion и `NO_REPLY`, но не
+запускает реальный summarizer или его wrapper. Миграционный тест использует реальные
+исходники локального baseline `12005c6262d431a4c9bfc1a7b980707457b03506` через
+`git show` и только synthetic SQLite backup-копии трёх баз. Для него этот commit
+должен присутствовать в локальной Git history. Оригиналы synthetic DB хешируются
+до и после. Тесты не проверяют реальный IMAP/Gateway, реальные данные, фактическую
+длительность минутного job или внешний trigger.
 
 ## План оператора — не выполнялся и требует отдельного разрешения
 
@@ -115,7 +137,11 @@ IMAP/Gateway, фактическую длительность минутного
    выбранным worker owner возможен **без отправки** `python3
    tools/agent_mail_delivery_worker.py --state-dir "$STATE" --recover-only`.
    Затем вернуть owners в порядке `aux-owner`, `notify-owner`, `context-owner` с
-   `--owner legacy`. Не сбрасывать `unknown` в `pending` и не откатывать код до
+   `--owner legacy`. Последний переход запрещён при любом worker-origin `unknown`
+   и при любом `unknown` context: старый binary может ошибочно принять marker
+   предыдущей попытки. Нужны реальные положительные receipts либо отдельно
+   согласованный безопасный план; фиктивный receipt не является разрешением.
+   Не сбрасывать `unknown` в `pending` и не откатывать код до
    старого бинарника, пока его recovery/ownership семантика не проверена на копии.
    Ошибки/work, оставшиеся `inflight` после SIGKILL, требуют recovery новой версией
    под соответствующим lock и сверки состояния до возврата старого бинарника.

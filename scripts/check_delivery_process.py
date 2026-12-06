@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import signal
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import time
@@ -340,6 +341,102 @@ class ProcessChecks(unittest.TestCase):
         elapsed = time.monotonic() - started
         print('synthetic slow CLI timeout seconds:', round(elapsed, 3), flush=True)
         self.assertLess(elapsed, 5)
+
+    def test_cold_quiet_tick_with_fake_snapshot_under_exec_bound(self):
+        with sqlite3.connect(self.state / 'mail.sqlite3') as db:
+            db.execute("INSERT INTO meta VALUES ('notify_delivery_owner', '\"worker\"')")
+            db.execute("INSERT INTO meta VALUES ('aux_delivery_owner', '\"worker\"')")
+        fake = self.state / 'fake-quiet-python'
+        snapshot = {'status': 'ok', 'uidvalidity': '77', 'messages': [],
+                    'next_cursor': {'uidvalidity': '77', 'last_uid': 0}, 'has_more': False}
+        fake.write_text('#!/usr/bin/env python3\nprint(' + repr(json.dumps(snapshot)) + ')\n')
+        fake.chmod(0o700)
+        code = ("import sys; sys.path.insert(0, sys.argv[1])\n"
+                "import agent_mail_router as r\n"
+                "from unittest.mock import patch\n"
+                "r.sys.executable = sys.argv[3]\n"
+                "with patch.object(r, 'routes_at', return_value={}):\n"
+                "    raise SystemExit(r.main(['--state-dir', sys.argv[2], 'tick', '--effects']))\n")
+        started = time.monotonic()
+        result = subprocess.run([sys.executable, '-c', code, str(ROOT / 'tools'), str(self.state), str(fake)],
+                                capture_output=True, text=True, timeout=19, check=False)
+        elapsed = time.monotonic() - started
+        self.assertEqual(result.returncode, 0, result.stderr)
+        event = json.loads(result.stdout)
+        self.assertIs(event['fire'], False)
+        self.assertEqual(event['state']['cursor']['last_uid'], 0)
+        self.assertLess(elapsed, 19)
+        print('synthetic cold quiet tick seconds:', round(elapsed, 3), flush=True)
+
+    def test_worker_owned_tick_aborts_slow_poll_before_exec_19s(self):
+        with sqlite3.connect(self.state / 'mail.sqlite3') as db:
+            db.execute("INSERT INTO meta VALUES ('notify_delivery_owner', '\"worker\"')")
+            db.execute("INSERT INTO meta VALUES ('aux_delivery_owner', '\"worker\"')")
+        fake = self.state / 'fake-python'; pid_path = self.state / 'fake-python.pid'
+        fake.write_text('#!/usr/bin/env python3\nimport os,time\n' +
+                        'open(' + repr(str(pid_path)) + ',"w").write(str(os.getpid()))\n' +
+                        'time.sleep(60)\n')
+        fake.chmod(0o700)
+        code = ("import sys; sys.path.insert(0, sys.argv[1])\n"
+                "import agent_mail_router as r\n"
+                "from unittest.mock import patch\n"
+                "r.sys.executable = sys.argv[3]\n"
+                "with patch.object(r, 'routes_at', return_value={}):\n"
+                "    raise SystemExit(r.main(['--state-dir', sys.argv[2], 'tick', '--effects']))\n")
+        started = time.monotonic(); reaped = False
+        try:
+            result = subprocess.run([sys.executable, '-c', code, str(ROOT / 'tools'), str(self.state), str(fake)],
+                                    capture_output=True, text=True, timeout=19, check=False)
+            elapsed = time.monotonic() - started
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertEqual(json.loads(result.stdout)['error'], 'mail_snapshot_failed')
+            self.assertLess(elapsed, 19)
+            pid = int(pid_path.read_text())
+            with self.assertRaises(ProcessLookupError):
+                os.kill(pid, 0)  # interrupted poll subprocess was reaped
+            reaped = True
+            with sqlite3.connect(self.state / 'mail.sqlite3') as db:
+                self.assertEqual(json.loads(db.execute("SELECT value FROM meta WHERE key='cursor'").fetchone()[0])['last_uid'], 0)
+            print('synthetic cold slow worker-owned tick seconds:', round(elapsed, 3), flush=True)
+        finally:
+            if not reaped and pid_path.exists():
+                # On external-timeout failure, clean up only the exact fake
+                # executable, never a recycled PID belonging to another process.
+                pid = int(pid_path.read_text())
+                try:
+                    args = Path(f'/proc/{pid}/cmdline').read_bytes().split(b'\0')
+                    if os.fsencode(fake) in args:
+                        os.kill(pid, signal.SIGKILL)
+                except (FileNotFoundError, ProcessLookupError):
+                    pass
+
+    def test_real_minute_spacing_intake_while_worker_rpc_blocked(self):
+        with sqlite3.connect(self.state / 'mail.sqlite3') as db:
+            db.execute("INSERT INTO meta VALUES ('notify_delivery_owner', '\"worker\"')")
+            db.execute("INSERT INTO meta VALUES ('aux_delivery_owner', '\"worker\"')")
+        self.launch()
+        snapshot = {'status': 'ok', 'uidvalidity': '77', 'messages': [],
+                    'next_cursor': {'uidvalidity': '77', 'last_uid': 0}, 'has_more': False}
+        def tick():
+            output = io.StringIO()
+            with patch.object(worker.router, 'poll', return_value=snapshot), \
+                    patch.object(worker.router, 'routes_at', return_value={}), redirect_stdout(output):
+                rc = worker.router.main(['--state-dir', str(self.state), 'tick', '--effects'])
+            event = json.loads(output.getvalue())
+            self.assertEqual(rc, 0); self.assertFalse(event['fire'])
+        started = time.monotonic(); tick()
+        delay = started + 60 - time.monotonic()
+        if delay > 0:
+            time.sleep(delay)
+        tick(); elapsed = time.monotonic() - started
+        self.assertGreaterEqual(elapsed, 60)
+        self.assertTrue(self.process.is_alive())
+        with self.assertRaises(BlockingIOError):
+            worker.run(self.state, BlockingGateway(None), time.monotonic() + 30, max_effects=1)
+        self.connection.send('ack')
+        self.assertTrue(self.connection.poll(30)); self.assertEqual(self.connection.recv(), ('result', ['sent']))
+        self.process.join(30); self.assertEqual(self.process.exitcode, 0)
+        print('synthetic real minute spacing seconds:', round(elapsed, 3), flush=True)
 
     def test_simultaneous_tick_does_not_starve_worker(self):
         self.connection, tick_remote = mp.get_context('fork').Pipe()

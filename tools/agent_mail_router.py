@@ -35,6 +35,9 @@ import agent_mail_readonly as readonly_checks
 import agent_mail_work as authorized_work
 
 TZ = ZoneInfo("Asia/Tbilisi")
+# Worker-owned intake must return ahead of the existing 19s exec boundary.
+# This is an inner runtime budget, not proof of external startup latency.
+WORKER_TICK_ALARM_SECONDS = 16
 
 
 class MailError(Exception):
@@ -808,6 +811,13 @@ def main(argv=None):
                                 raise MailError('aux_owner_transfer_required')
                             if kind == 'context' and args.owner == 'legacy' and store.get('notify_delivery_owner', 'legacy') == 'worker':
                                 raise MailError('notify_owner_transfer_required')
+                            if kind == 'context' and args.owner == 'legacy':
+                                if store.db.execute("SELECT 1 FROM delivery_worker_uncertain u JOIN effects e ON e.id=u.effect_id WHERE e.status='unknown' LIMIT 1").fetchone():
+                                    # Old binaries ignore provenance and can match
+                                    # an earlier attempt against an ambiguous marker.
+                                    raise MailError('worker_uncertain_blocks_legacy')
+                                if store.db.execute("SELECT 1 FROM effects WHERE kind='context' AND status='unknown' LIMIT 1").fetchone():
+                                    raise MailError('context_unknown_blocks_legacy')
                             store.put(kind + '_delivery_owner', args.owner)
             print(canonical({'status': 'ok', kind + '_owner': args.owner}))
             return 0
@@ -823,6 +833,12 @@ def main(argv=None):
                 aux_owner = store.get('aux_delivery_owner', 'legacy')
                 if aux_owner not in ('legacy', 'worker'):
                     raise MailError('aux_owner_invalid')
+                if (aux_owner == 'worker' and store.get('context_delivery_owner', 'legacy') == 'worker'
+                        and store.get('notify_delivery_owner', 'legacy') == 'worker'):
+                    # Bound the entire worker-owned tick, including a slow poll,
+                    # leaving a margin before the existing 19s exec cutoff.
+                    remaining = runtime_started + WORKER_TICK_ALARM_SECONDS - time.monotonic()
+                    signal.setitimer(signal.ITIMER_REAL, max(.001, remaining))
                 # Error delivery is independent of successful IMAP polling and routing.
                 error_dispatch = ledger.dispatch_error(Telegram()) if args.effects and aux_owner == 'legacy' else {'status': 'worker_owned' if aux_owner == 'worker' else 'disabled'}
                 snapshot_result = poll(store.get("cursor"))
