@@ -43,8 +43,18 @@ def load_profile():
         if line and not line.startswith("#"):
             key, value = line.split("=", 1)
             values[key] = value
+    # Legacy deployments may share the same private profile with the portable adapter.
+    # Select one complete key family so credentials from different profiles cannot be mixed.
+    fields = ("USER", "HOST", "PASS")
+    if not any(f"AGENT_MAIL_{field}" in values for field in fields):
+        for field in fields:
+            legacy_key = f"SYNCOPIA_MAIL_{field}"
+            if legacy_key in values:
+                values[f"AGENT_MAIL_{field}"] = values[legacy_key]
     if values.get("AGENT_MAIL_USER") != ACCOUNT:
         raise SnapshotError("mailbox_identity_mismatch")
+    if not all(values.get(f"AGENT_MAIL_{field}") for field in fields):
+        raise SnapshotError("mail_profile_incomplete")
     return values
 
 

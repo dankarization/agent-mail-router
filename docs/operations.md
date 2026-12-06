@@ -259,3 +259,23 @@ complete and batch-status operations. After an uncertain completion it queries
 the same batch ID and stops on a committed result; it does not launch free-form
 workspace diagnostics or infer delivery. This repository supplies the status
 operation but does not change or enforce an existing scheduler's instructions.
+
+### Existing IMAP profiles and PostgreSQL Gateway deployments
+
+The read-only IMAP snapshot accepts a complete `AGENT_MAIL_USER`, `AGENT_MAIL_HOST`
+and `AGENT_MAIL_PASS` profile. When none of those keys is present, it accepts the
+legacy `SYNCOPIA_MAIL_USER`, `SYNCOPIA_MAIL_HOST` and `SYNCOPIA_MAIL_PASS` family.
+The configured account must match either way. Mixing families cannot complete a
+partial profile. Switching the key names requires no cursor reset.
+
+When the mail helper runs outside a PostgreSQL Gateway service and the CLI needs
+that service's database selection, set `gateway_database_env_file` in the private
+operator settings to the service's env file. The file must be regular, owned by
+the helper user and inaccessible to group and others. Use one literal
+`OPENCLAW_DATABASE_DSN=postgresql://...` assignment. An inherited DSN takes
+precedence. The helper reads only that key into the Gateway CLI child environment.
+The setting is optional for deployments where the CLI already works.
+
+If the delivery budget is nearly exhausted, the helper defers the read-only
+lookup for an older unconfirmed context. It records a successful delivery only
+after finding the matching receipt, and leaves uncertain deliveries held.
