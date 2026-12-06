@@ -63,6 +63,8 @@ with tempfile.TemporaryDirectory(prefix="mail-router-check-", dir=ROOT / ".local
     sys.addaudithook(guard)
     suite = unittest.defaultTestLoader.discover(
         str(ROOT / "tools/tests"), pattern="test_agent_mail_*.py")
+    suite.addTests(unittest.TestLoader().discover(
+        str(ROOT / "tests"), pattern="test_agent_mail_*.py"))
     for name, module in list(sys.modules.items()):
         if name.startswith(("agent_mail_", "test_agent_mail_")):
             assert Path(module.__file__).resolve().is_relative_to(ROOT), name

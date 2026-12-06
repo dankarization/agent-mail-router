@@ -29,6 +29,21 @@
       "sha256": "69e6a0eb0791c0cf3f76997cff581f10b9a935f8330038998c75eb299e7e1adf"
     },
     {
+      "path": "docs/mail-delivery-terra.md",
+      "bytes": 4615,
+      "sha256": "657b2aaeecbf21be29b48f307a145a3a673cfaea173e70d6447c79fb337d75dd"
+    },
+    {
+      "path": "docs/mail-integration-status-ru.md",
+      "bytes": 4366,
+      "sha256": "cbcd22a7fcf95e0e1ebc1b256d55beab5f1c9cbe365a0423b2fa6d1d78dc37cc"
+    },
+    {
+      "path": "docs/mail-poll-terra.md",
+      "bytes": 2111,
+      "sha256": "a062c409433d7773337fb47f6f996e42028a6847152371f6fffcb0b7e365317a"
+    },
+    {
       "path": "docs/operations.md",
       "bytes": 12882,
       "sha256": "1d98a486eda6c333950995112984e22c8a4f3bd64b0d8f4f60db6db58547fb79"
@@ -65,8 +80,8 @@
     },
     {
       "path": "scripts/check.py",
-      "bytes": 4126,
-      "sha256": "5ee51b0d961e6b68f39885ecfde217b620c0f9c3df5b1703a29820a660a1be60"
+      "bytes": 4239,
+      "sha256": "ec07e0350662d750e8a873f1f30e62d4ed4f5ddfba7b68b6e1072a29a4d93bfd"
     },
     {
       "path": "scripts/mail-trigger-result.js",
@@ -79,6 +94,16 @@
       "sha256": "79c238afeab396df16904f148d8a840f519937a015f23e41a9288fad3d5fa098"
     },
     {
+      "path": "tests/test_agent_mail_delivery_worker.py",
+      "bytes": 5984,
+      "sha256": "d84d2368feddc111565a6cbbc3bfa48145ec367a94a1af40668f4e246f48bced"
+    },
+    {
+      "path": "tests/test_agent_mail_poll.py",
+      "bytes": 5177,
+      "sha256": "7d21fda5ebdff5c54378b4bd070c189dd81a365ed4c8c00a1f896ff5500a11e4"
+    },
+    {
       "path": "tools/agent_mail_analyzer.py",
       "bytes": 14248,
       "sha256": "835ee6979220776eaf357c9d436c5ed7ef8627128413eb8ce32915e98b6b139a"
@@ -87,6 +112,11 @@
       "path": "tools/agent_mail_content.py",
       "bytes": 27437,
       "sha256": "38ae2fc4133b49ac33515b9dba4ed0814fcbbdb555fdc9b79492f7c599f0ad71"
+    },
+    {
+      "path": "tools/agent_mail_delivery_worker.py",
+      "bytes": 9065,
+      "sha256": "fb7cd2f55d270e0015bd4a14b89a541d9312072c57a9aa6f867461d767cf0397"
     },
     {
       "path": "tools/agent_mail_lifecycle.py",
@@ -120,8 +150,8 @@
     },
     {
       "path": "tools/agent_mail_snapshot.py",
-      "bytes": 15557,
-      "sha256": "c004dc857da08b52d0c8dfb9e172f9ddfcaf8b8eb6692fd7e572f8185ad4039e"
+      "bytes": 15879,
+      "sha256": "663fa718b5ee0db5bc5d326535744360097e6ea1e720c2998e75709f1a991e22"
     },
     {
       "path": "tools/agent_mail_watchdog.py",

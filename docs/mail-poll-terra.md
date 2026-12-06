@@ -29,6 +29,5 @@ The runtime's 18-second snapshot and 27-second tick budgets are compatible with
 an interval of 60 seconds in principle; network, lock contention, scheduler
 semantics and real mailbox latency have not been measured or changed here.
 
-The repository source manifest and offline check runner's discovery list require
-an owner-authorized update to incorporate this source change, this document and
-`tests/test_agent_mail_poll.py`; those files are outside the delegated write scope.
+The repository source manifest and offline check runner include this document,
+the snapshot change and `tests/test_agent_mail_poll.py`.
