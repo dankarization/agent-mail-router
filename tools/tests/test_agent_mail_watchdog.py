@@ -30,6 +30,8 @@ class WatchdogTests(unittest.TestCase):
             db.execute('INSERT INTO cron_jobs VALUES (?,?,?,?,?)', ('job', 'store', 1,
                        json.dumps({'schedule': {'everyMs': 900000}, 'payload': 'PRIVATE_BODY'}), '{}'))
         with sqlite3.connect(self.state / 'mail.sqlite3') as db:
+            # Real router DB always has meta; the empty table means legacy owner.
+            db.execute('CREATE TABLE meta(key TEXT PRIMARY KEY,value TEXT NOT NULL)')
             db.execute("CREATE TABLE effects(id TEXT,kind TEXT,status TEXT,target TEXT,receipt TEXT,summary_id TEXT DEFAULT 'summary')")
             db.execute('CREATE TABLE batches(id TEXT,result TEXT)')
             db.execute('CREATE TABLE mail(payload TEXT)')
@@ -234,7 +236,6 @@ class WatchdogTests(unittest.TestCase):
         self.ledger.error('mail-service', 'watchdog_unresolved', now=self.now+1)
         held = {'version':1,'status':'held','outcome':'semantic_processing_unavailable'}
         with sqlite3.connect(self.state/'mail.sqlite3') as db:
-            db.execute('CREATE TABLE meta(key TEXT PRIMARY KEY,value TEXT)')
             db.execute('INSERT INTO meta VALUES (?,?)', ('semantic_queue_v1:test', json.dumps(held)))
         for offset in (302, 602, 902, 1202):
             observed = self.collect(self.now+offset)

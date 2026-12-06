@@ -78,6 +78,7 @@ reported in `dispatch`, with top-level `status=degraded` (exit 0). The admitted
 `fire`, `batch` and authoritative `state.cursor` are still returned; callers must
 process them even when delivery is degraded. This is not a successful-delivery
 claim. Polling, storage, deadline and unexpected runtime failures remain errors.
+In fully worker-owned mode the tick uses a 16-second internal deadline; the following defaults apply to legacy mode. Real startup and cleanup latency remain unverified.
 Gateway calls retain a 7-second RPC ceiling and 10-second process ceiling.
 The scheduled headless trigger gives one tick a hard 30-second wall clock
 (`HEADLESS_TRIGGER_WALL_CLOCK_MS`). The helper therefore bounds itself strictly
@@ -157,8 +158,10 @@ message ID (including the current `__openclaw.id` history shape). A quoted user
 marker, an ordinary model response or a marker without a receipt is not proof. Independent topics continue.
 
 After independently proving receipt or definitive non-delivery, operator commands
-`resolve`, `resolve-error` and `resolve-legacy` accept evidence. Read their CLI
-help; do not invent receipt strings or delete rows to force retry.
+`resolve`, `resolve-error` and `resolve-legacy` accept evidence, subject to stricter
+worker-uncertain protections: worker-owned uncertain effects and unknown error
+deliveries cannot be reset to pending with `not-sent`. Read their CLI help; do
+not invent receipt strings or delete rows to force retry.
 
 ## Deferred originals, documents and Seen
 

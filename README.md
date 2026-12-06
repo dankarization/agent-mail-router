@@ -114,8 +114,12 @@ destinations may use one operator-configured general fallback; timeouts and
 incomplete listings do not establish absence. External task reports retain their
 exact audience on destination failure instead of widening it to general mail.
 
-No scheduler definition, system service, SMTP sender, automation workflow,
-Gateway configuration, A2A rollout or other project's code is included.
+No active scheduler definition, system service, SMTP sender, automation workflow,
+Gateway configuration, A2A rollout or other project's code is included. The disabled
+[mail schedule fixture](examples/mail-schedule.example.json) is an illustration,
+not an installed schedule or a replacement for the existing trigger consumer.
+See [mail delivery integration](docs/mail-integration-status-ru.md) for test scope,
+operator prerequisites and rollback risks.
 
 Optional, review-gated semantic routing can copy new fallback mail context into
 an eligible existing session without granting work authority. See

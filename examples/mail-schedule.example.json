@@ -1,0 +1,19 @@
+{
+  "enabled": false,
+  "purpose": "Illustrative test fixture only; not a scheduler installation",
+  "preconditions": ["existing initialized state", "same reviewed binary version", "context, notify and aux owners explicitly transferred to worker", "existing trigger consumer must process tick fire/batch and call complete; a shell timer alone is insufficient"],
+  "tasks": [
+    {
+      "id": "mail-intake",
+      "period_seconds": 60,
+      "overlap": "skip",
+      "argv": ["python3", "tools/agent_mail_router.py", "--state-dir", "<STATE_DIR>", "--routes", "<STATE_DIR>/routes.json", "tick"]
+    },
+    {
+      "id": "mail-delivery",
+      "period_seconds": 60,
+      "overlap": "skip",
+      "argv": ["python3", "tools/agent_mail_delivery_worker.py", "--state-dir", "<STATE_DIR>", "--routes", "<STATE_DIR>/routes.json", "--budget", "180", "--rpc-timeout", "30"]
+    }
+  ]
+}

@@ -61,7 +61,12 @@ class AnalyzerTests(unittest.TestCase):
         self.w.observe(self.snapshot(lanes),self.now+1)
         self.w.observe(self.snapshot(lanes),self.now+302)
         def race(_):
-            with closing(w.Watchdog(self.path)) as watcher:return watcher.analyze_one(self.success,self.now+400)
+            with closing(w.Watchdog(self.path)) as watcher:
+                # This test asserts concurrent admission accounting, not the
+                # production two-second busy policy. Slow durable test media
+                # can keep a concurrent transaction open for several seconds.
+                watcher.db.execute('PRAGMA busy_timeout=30000')
+                return watcher.analyze_one(self.success,self.now+400)
         with ThreadPoolExecutor(max_workers=4) as pool:list(pool.map(race,range(8)))
         self.assertEqual(self.w.status()['actual_admissions'],2)
         self.assertEqual(self.w.status()['llm_calls'],2)

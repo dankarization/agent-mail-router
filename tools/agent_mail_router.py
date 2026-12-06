@@ -31,13 +31,16 @@ STATE = ROOT / "state/mail-routing"
 from agent_mail_settings import CLI, OPENCLAW_CONFIG, UI_BASE, destination
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from agent_mail_content import SENDERS, PRIMARY_SENDERS, CONTENT_ROOT, read_manifest, source_for
-from agent_mail_lifecycle import Ledger, record_error, fixed_code, COMPONENTS
+from agent_mail_lifecycle import Ledger, record_error, fixed_code, COMPONENTS, effect_lock
 import agent_mail_external as external
 
 import agent_mail_readonly as readonly_checks
 import agent_mail_work as authorized_work
 
 TZ = ZoneInfo("Asia/Tbilisi")
+# Worker-owned intake must return ahead of the existing 19s exec boundary.
+# This is an inner runtime budget, not proof of external startup latency.
+WORKER_TICK_ALARM_SECONDS = 16
 
 
 class MailError(Exception):
@@ -187,9 +190,9 @@ def link(key):
     return UI_BASE + "/chat/" + parts[1] + "/~key/" + "/".join(parts[2:])
 
 
-def run_json(argv, timeout=6):
+def run_json(argv, timeout=6, pass_fds=()):
     try:
-        p = subprocess.run(argv, capture_output=True, timeout=tick_timeout(timeout), check=False)
+        p = subprocess.run(argv, capture_output=True, timeout=tick_timeout(timeout), check=False, pass_fds=pass_fds)
         tick_checkpoint("command_result")
         if p.returncode:
             raise MailError("command_failed")
@@ -391,6 +394,14 @@ class Store:
             CREATE TABLE IF NOT EXISTS delivery_fallbacks (
                 summary_id TEXT PRIMARY KEY, route_json TEXT NOT NULL,
                 unavailable_json TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS delivery_worker_claims (
+                effect_id TEXT PRIMARY KEY, token TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS delivery_worker_uncertain (
+                effect_id TEXT PRIMARY KEY);
+            CREATE TRIGGER IF NOT EXISTS delivery_worker_invalidate_claim
+                AFTER UPDATE OF status ON effects
+                WHEN NEW.status NOT IN ('inflight','unknown')
+                BEGIN DELETE FROM delivery_worker_claims WHERE effect_id=NEW.id; END;
         """)
         self.routes = routes
         with self.db:
@@ -399,7 +410,11 @@ class Store:
                     if ids(mid) != [mid]:
                         raise MailError("anchor_invalid")
                     self.db.execute("INSERT OR IGNORE INTO anchors VALUES (?,?)", (mid, r["id"]))
-            self.db.execute("UPDATE effects SET status='unknown',error='interrupted_after_intent' WHERE status='inflight'")
+            # Worker-owned claims may still be running outside runtime.lock. Only
+            # their singleton owner may recover them after acquiring its lock.
+            self.db.execute("UPDATE effects SET status='unknown',error='interrupted_after_intent' "
+                            "WHERE status='inflight' AND NOT EXISTS "
+                            "(SELECT 1 FROM delivery_worker_claims c WHERE c.effect_id=effects.id)")
 
     def get(self, key, default=None):
         row = self.db.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
@@ -786,10 +801,16 @@ class Store:
     def dispatch_one(self, gateway, telegram, clock=utcnow, deadline=None):
         # FIFO summaries, contexts first WITHIN each summary. New contexts cannot
         # starve an older ready notification. Held effects are never retried.
-        row = self.db.execute("SELECT e.* FROM effects e JOIN summaries s ON s.id=e.summary_id WHERE e.status='pending' AND (e.kind='context' OR ?=1) ORDER BY s.rowid,CASE e.kind WHEN 'context' THEN 0 ELSE 1 END,e.rowid LIMIT 1",
-                              (int(day(clock())),)).fetchone()
+        owner = self.get('context_delivery_owner', 'legacy')
+        if owner not in ('legacy', 'worker'):
+            raise MailError('context_owner_invalid')
+        notify_owner = self.get('notify_delivery_owner', 'legacy')
+        if notify_owner not in ('legacy', 'worker'):
+            raise MailError('notify_owner_invalid')
+        row = self.db.execute("SELECT e.* FROM effects e JOIN summaries s ON s.id=e.summary_id WHERE e.status='pending' AND ((e.kind='context' AND ?=1) OR (e.kind='notify' AND ?=1)) ORDER BY s.rowid,CASE e.kind WHEN 'context' THEN 0 ELSE 1 END,e.rowid LIMIT 1",
+                              (int(owner == 'legacy'), int(notify_owner == 'legacy' and day(clock())))).fetchone()
         if not row:
-            uncertain = self.db.execute("SELECT * FROM effects WHERE status='unknown' AND kind='context' ORDER BY rowid LIMIT 1").fetchone()
+            uncertain = (self.db.execute("SELECT * FROM effects WHERE status='unknown' AND kind='context' AND NOT EXISTS (SELECT 1 FROM delivery_worker_claims c WHERE c.effect_id=effects.id) AND NOT EXISTS (SELECT 1 FROM delivery_worker_uncertain u WHERE u.effect_id=effects.id) ORDER BY rowid LIMIT 1").fetchone() if owner == 'legacy' else None)
             if uncertain:
                 receipt = gateway.find(uncertain["target"], "MAIL-" + uncertain["id"])
                 tick_checkpoint("reconcile_result")
@@ -852,6 +873,9 @@ class Store:
 
     def status(self):
         return {"cursor": self.get("cursor"), "has_more": self.get("has_more", False),
+                "context_delivery_owner": self.get("context_delivery_owner", "legacy"),
+                "notify_delivery_owner": self.get("notify_delivery_owner", "legacy"),
+                "aux_delivery_owner": self.get("aux_delivery_owner", "legacy"),
                 "triage_count": self.db.execute("SELECT count(*) FROM mail WHERE route IS NULL AND reason!='duplicate_message_id'").fetchone()[0],
                 "triage": [dict(r) for r in self.db.execute("SELECT key,message_id,reason FROM mail WHERE route IS NULL AND reason!='duplicate_message_id' ORDER BY rowid LIMIT 30")],
                 "effects": [dict(r) for r in self.db.execute("SELECT kind,status,count(*) AS count FROM effects GROUP BY kind,status")],
@@ -898,6 +922,12 @@ def main(argv=None):
     group.add_argument("--result-b64")
     group.add_argument("--result-json")
     sub.add_parser("status")
+    p = sub.add_parser("context-owner", help="Offline controlled ownership switch; no delivery")
+    p.add_argument("--owner", choices=("legacy", "worker"), required=True)
+    p = sub.add_parser("notify-owner", help="Offline controlled notification ownership switch; no delivery")
+    p.add_argument("--owner", choices=("legacy", "worker"), required=True)
+    p = sub.add_parser("aux-owner", help="Offline controlled error/Seen/work ownership switch; no delivery")
+    p.add_argument("--owner", choices=("legacy", "worker"), required=True)
     p = sub.add_parser("batch-status", help="Read durable completion status by batch ID")
     p.add_argument("--batch", required=True)
     p = sub.add_parser("dispatch", help="Existing effects only; no IMAP poll, model or Seen work")
@@ -951,6 +981,7 @@ def main(argv=None):
     expired = False
     store = None
     ledger = None
+    aux_owner = 'legacy'
     completion_candidate = None
     completion = None
 
@@ -971,8 +1002,10 @@ def main(argv=None):
             elif args.command == 'resolve-error':
                 if not args.receipt.strip() or len(args.receipt) > 300:
                     raise MailError('receipt_required')
-                with ledger.db:
-                    count = ledger.db.execute("UPDATE errors SET status=?,receipt=?,delivery_error=NULL,next_attempt=0 WHERE id=? AND status IN ('unknown','inflight','rejected')",
+                with effect_lock(args.state_dir, 'error-delivery'), ledger.db:
+                    if args.outcome == 'not-sent' and ledger.db.execute("SELECT 1 FROM errors WHERE id=? AND status='unknown'", (args.id,)).fetchone():
+                        raise MailError('error_unknown_not_retryable')
+                    count = ledger.db.execute("UPDATE errors SET status=?,receipt=?,delivery_error=NULL,next_attempt=0 WHERE id=? AND status IN ('unknown','rejected')",
                                               ('sent' if args.outcome == 'sent' else 'pending', args.receipt, args.id)).rowcount
                     if count != 1:
                         raise MailError('error_not_resolvable')
@@ -980,6 +1013,44 @@ def main(argv=None):
             else:
                 out = ledger.status()
             print(canonical(out))
+            return 0
+        if args.command in ('context-owner', 'notify-owner', 'aux-owner'):
+            # Same ordering as worker.run: singleton first, then runtime lock.
+            # No caller can switch while the worker process holds its singleton.
+            # This does not prove remote RPC quiescence after process exit.
+            with (args.state_dir / 'delivery-worker.lock').open('a') as owner_lock:
+                fcntl.flock(owner_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                with (args.state_dir / 'runtime.lock').open('a') as runtime_lock:
+                    fcntl.flock(runtime_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    store = Store(args.state_dir / 'mail.sqlite3', routes_at(args.routes))
+                    from contextlib import ExitStack
+                    with ExitStack() as stack:
+                        # No effect owner may be active during the transfer.
+                        for name in ('error-delivery', 'seen-delivery', 'work-delivery'):
+                            stack.enter_context(effect_lock(args.state_dir, name))
+                        with store.db:
+                            if store.db.execute("SELECT 1 FROM delivery_worker_claims LIMIT 1").fetchone():
+                                raise MailError('context_owner_claims_require_recovery')
+                            kind = {'context-owner': 'context', 'notify-owner': 'notify', 'aux-owner': 'aux'}[args.command]
+                            if kind != 'aux' and store.db.execute("SELECT 1 FROM effects WHERE kind=? AND status='inflight' LIMIT 1", (kind,)).fetchone():
+                                raise MailError('delivery_owner_inflight')
+                            if kind == 'notify' and args.owner == 'worker' and store.get('context_delivery_owner', 'legacy') != 'worker':
+                                raise MailError('context_worker_required')
+                            if kind == 'aux' and args.owner == 'worker' and (store.get('context_delivery_owner', 'legacy') != 'worker' or store.get('notify_delivery_owner', 'legacy') != 'worker'):
+                                raise MailError('delivery_workers_required')
+                            if kind == 'notify' and args.owner == 'legacy' and store.get('aux_delivery_owner', 'legacy') == 'worker':
+                                raise MailError('aux_owner_transfer_required')
+                            if kind == 'context' and args.owner == 'legacy' and store.get('notify_delivery_owner', 'legacy') == 'worker':
+                                raise MailError('notify_owner_transfer_required')
+                            if kind == 'context' and args.owner == 'legacy':
+                                if store.db.execute("SELECT 1 FROM delivery_worker_uncertain u JOIN effects e ON e.id=u.effect_id WHERE e.status='unknown' LIMIT 1").fetchone():
+                                    # Old binaries ignore provenance and can match
+                                    # an earlier attempt against an ambiguous marker.
+                                    raise MailError('worker_uncertain_blocks_legacy')
+                                if store.db.execute("SELECT 1 FROM effects WHERE kind='context' AND status='unknown' LIMIT 1").fetchone():
+                                    raise MailError('context_unknown_blocks_legacy')
+                            store.put(kind + '_delivery_owner', args.owner)
+            print(canonical({'status': 'ok', kind + '_owner': args.owner}))
             return 0
         with (args.state_dir / "runtime.lock").open("a") as lock:
             # Completion retries serialize behind another helper invocation;
@@ -992,9 +1063,19 @@ def main(argv=None):
                            json.loads(base64.b64decode(args.trigger_state_b64, validate=True)) if args.trigger_state_b64 else {})
                 tick_checkpoint("bootstrap")
                 store.bootstrap(trigger)
+                aux_owner = store.get('aux_delivery_owner', 'legacy')
+                if aux_owner not in ('legacy', 'worker'):
+                    raise MailError('aux_owner_invalid')
+                if (aux_owner == 'worker' and store.get('context_delivery_owner', 'legacy') == 'worker'
+                        and store.get('notify_delivery_owner', 'legacy') == 'worker'):
+                    # Bound the entire worker-owned tick, including a slow poll,
+                    # leaving a margin before the existing 19s exec cutoff.
+                    _tick_deadline = min(_tick_deadline, runtime_started + WORKER_TICK_ALARM_SECONDS)
+                    remaining = _tick_deadline - time.monotonic()
+                    signal.setitimer(signal.ITIMER_REAL, max(.001, remaining))
                 # Error delivery is independent of successful IMAP polling and routing.
                 tick_checkpoint("error_dispatch")
-                error_dispatch = ledger.dispatch_error(Telegram()) if args.effects else {'status': 'disabled'}
+                error_dispatch = ledger.dispatch_error(Telegram()) if args.effects and aux_owner == 'legacy' else {'status': 'worker_owned' if aux_owner == 'worker' else 'disabled'}
                 snapshot_result = poll(store.get("cursor"))
                 tick_checkpoint("ingest")
                 semantic_queue = store.ingest(snapshot_result, semantic_enqueue=args.semantic_enqueue)
@@ -1035,7 +1116,7 @@ def main(argv=None):
                     if effect["status"] in ("quiet", "deferred", "pending", "error"):
                         break
                 seen_dispatch = {'status': 'disabled'}
-                if (args.effects and time.monotonic() - runtime_started < TICK_SEEN_SECONDS
+                if (args.effects and aux_owner == 'legacy' and time.monotonic() - runtime_started < TICK_SEEN_SECONDS
                         and _tick_deadline - time.monotonic() >= 2):
                     tick_checkpoint("seen")
                     pending = ledger.db.execute("SELECT key FROM seen WHERE status='pending' ORDER BY rowid LIMIT 1").fetchone()
@@ -1048,7 +1129,7 @@ def main(argv=None):
                             seen_dispatch = {'status': 'pending'}
                 effect = effects if args.effects else [{"status": "disabled"}]
                 work_dispatch = {"status": "deferred"}
-                if args.effects and delivery_deadline - time.monotonic() >= 4:
+                if args.effects and aux_owner == 'legacy' and delivery_deadline - time.monotonic() >= 4:
                     try:
                         tick_checkpoint("work")
                         work_dispatch = authorized_work.service(
@@ -1100,7 +1181,9 @@ def main(argv=None):
                 if not args.receipt.strip() or len(args.receipt) > 300:
                     raise MailError("receipt_required")
                 with store.db:
-                    count = store.db.execute("UPDATE effects SET status=?,receipt=?,error=NULL WHERE id=? AND status IN ('unknown','rejected')",
+                    if args.outcome == 'not-sent' and store.db.execute("SELECT 1 FROM delivery_worker_uncertain WHERE effect_id=?", (args.effect,)).fetchone():
+                        raise MailError('context_worker_uncertain_not_retryable')
+                    count = store.db.execute("UPDATE effects SET status=?,receipt=?,error=NULL WHERE id=? AND status IN ('unknown','rejected') AND NOT EXISTS (SELECT 1 FROM delivery_worker_claims c WHERE c.effect_id=effects.id)",
                                              ("sent" if args.outcome == "sent" else "pending", args.receipt, args.effect)).rowcount
                     if count != 1:
                         raise MailError("effect_not_resolvable")
@@ -1165,7 +1248,7 @@ def main(argv=None):
             return 1
         alert = (exc.error_outbox if isinstance(exc, MailError) else None) or record_error(args.state_dir, 'mail-monitor', code)
         dispatched = {'status': 'retained'}
-        if args.command == 'tick' and args.effects and ledger and time.monotonic() - runtime_started < TICK_DISPOSE_SECONDS:
+        if args.command == 'tick' and args.effects and aux_owner == 'legacy' and ledger and time.monotonic() - runtime_started < TICK_DISPOSE_SECONDS:
             try:
                 dispatched = ledger.dispatch_error(Telegram())
             except Exception:

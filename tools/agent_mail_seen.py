@@ -78,7 +78,17 @@ def flags(client, uid):
     return sorted(v.decode('ascii') for v in match[1].split())
 
 
-def apply_seen(client, message, proof, ledger):
+def apply_seen(client, message, proof, ledger, owner='legacy', worker_lock_fd=None):
+    # Serialize owner check and attempt, including their read-back proof.
+    from agent_mail_lifecycle import effect_lock, auxiliary_owner, owns_worker_lock
+    with effect_lock(ledger.state, 'seen-delivery'):
+        if (owner not in ('legacy', 'worker') or auxiliary_owner(ledger.state) != owner
+                or (owner == 'worker' and not owns_worker_lock(ledger.state, worker_lock_fd))):
+            raise SeenError('seen_owner_mismatch')
+        return _apply_seen_owned(client, message, proof, ledger)
+
+
+def _apply_seen_owned(client, message, proof, ledger):
     from agent_mail_snapshot import check, response_number
     uid = message['uid']
     validity, expected_uid = message['key'].split(':')
