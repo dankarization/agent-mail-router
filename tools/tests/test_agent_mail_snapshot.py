@@ -255,6 +255,22 @@ class SnapshotTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertEqual(json.loads(out.getvalue())["error"], "timeout")
 
+    def test_legacy_profile_requires_the_same_account_and_complete_credentials(self):
+        def load(text):
+            with patch.object(Path, "read_text", return_value=text):
+                return mail.load_profile()
+
+        profile = (f"SYNCOPIA_MAIL_USER={mail.ACCOUNT}\n"
+                   "SYNCOPIA_MAIL_HOST=imap.example.invalid\nSYNCOPIA_MAIL_PASS=fixture\n")
+        self.assertEqual(load(profile)["AGENT_MAIL_HOST"], "imap.example.invalid")
+        with self.assertRaisesRegex(mail.SnapshotError, "mailbox_identity_mismatch"):
+            load(profile.replace(mail.ACCOUNT, "other@example.invalid"))
+        with self.assertRaisesRegex(mail.SnapshotError, "mail_profile_incomplete"):
+            load(profile + f"AGENT_MAIL_USER={mail.ACCOUNT}\n")
+        native = (f"AGENT_MAIL_USER={mail.ACCOUNT}\n"
+                  "AGENT_MAIL_HOST=native.example.invalid\nAGENT_MAIL_PASS=native-fixture\n")
+        self.assertEqual(load(profile + native)["AGENT_MAIL_HOST"], "native.example.invalid")
+
     def test_only_expected_profile_identity(self):
         text = "AGENT_MAIL_USER=somebody-else@example.invalid\nAGENT_MAIL_PASS=SECRET"
         with patch.object(Path, "read_text", return_value=text):

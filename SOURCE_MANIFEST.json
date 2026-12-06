@@ -80,8 +80,8 @@
     },
     {
       "path": "docs/operations.md",
-      "bytes": 16790,
-      "sha256": "95b6bf6561cfd55f377d4147e9ee256193bacc64705fee07b42d5dbbd120db3d"
+      "bytes": 18022,
+      "sha256": "ef8f86c87f441f76e975d1e5c1c574d716f3c724381f0d16866ce4f36bd25749"
     },
     {
       "path": "docs/readonly-checks.md",
@@ -200,8 +200,8 @@
     },
     {
       "path": "tools/agent_mail_router.py",
-      "bytes": 71175,
-      "sha256": "d2cdb4db6dde3d509bfd6e25faf5539159e620903ec9674d3a1e151ab8d24dfa"
+      "bytes": 72622,
+      "sha256": "27d596fb0d2797c18e121c082048275c4ddf5e63aab3ffdf95ac20d21680644a"
     },
     {
       "path": "tools/agent_mail_routing.py",
@@ -240,13 +240,13 @@
     },
     {
       "path": "tools/agent_mail_settings.py",
-      "bytes": 2820,
-      "sha256": "0782aa98a364353e03e4a49ea5105b9161a8344a5160e32487c7ff6d153c44f3"
+      "bytes": 2953,
+      "sha256": "2916f38f496cb9e682b47e7ca84af3a7bf48c407f28d610199934e71010f8260"
     },
     {
       "path": "tools/agent_mail_snapshot.py",
-      "bytes": 15731,
-      "sha256": "4c11d59f608ea093a9749108546e471b62b23c7c07a2ba7a883acca0eff6397c"
+      "bytes": 16327,
+      "sha256": "be4cbba245779861a3958f2b6835a490c3427082ec3163d3f703391965aa4bc6"
     },
     {
       "path": "tools/agent_mail_watchdog.py",
@@ -280,8 +280,8 @@
     },
     {
       "path": "tools/tests/test_agent_mail_delivery_progress.py",
-      "bytes": 18105,
-      "sha256": "44dfe98218ca15206911cb3ed7e0f46e811c7a2167bf9ce93baabb18cec506d8"
+      "bytes": 20849,
+      "sha256": "a708cf1e53a462e8ee596c339206a60db5b4a5c7afdcf574e4a79c95ad21f751"
     },
     {
       "path": "tools/tests/test_agent_mail_external.py",
@@ -370,8 +370,8 @@
     },
     {
       "path": "tools/tests/test_agent_mail_snapshot.py",
-      "bytes": 12751,
-      "sha256": "3a7f19e452ccd82b006f79f3b1f7868eb1f2b58991dafb220f0cd089836f0547"
+      "bytes": 13757,
+      "sha256": "1c597bfa8651f33f281d48eb055378fca6e06bdd7a597be1c8b101f9928a6c68"
     },
     {
       "path": "tools/tests/test_agent_mail_trigger_deadline.py",

@@ -1,6 +1,7 @@
 """Incident-21305af regressions: real queues/CLI, synthetic clocks and transports."""
 import io
 import json
+from pathlib import Path
 import sqlite3
 import unittest
 from contextlib import redirect_stdout
@@ -101,7 +102,7 @@ class DeliveryProgressTests(unittest.TestCase):
         self.complete([routing.msg(1, reply="<beta@test.local>")])
         now = [0.0]
         calls = []
-        def bounded(argv, timeout=6):
+        def bounded(argv, timeout=6, env=None):
             calls.append((argv[3], timeout))
             now[0] += min(6, timeout)
             if timeout < 6:
@@ -112,6 +113,50 @@ class DeliveryProgressTests(unittest.TestCase):
         self.assertEqual(out["status"], "deferred")
         self.assertEqual([x[0] for x in calls], ["sessions.list"])
         self.assertEqual(self.db.db.execute("SELECT status FROM effects ORDER BY rowid LIMIT 1").fetchone()[0], "pending")
+
+    def test_gateway_cli_only_loads_the_dsn_from_a_private_operator_profile(self):
+        profile = Path(self.tmp.name) / "gateway.env"
+        dsn = "postgresql://database.example.invalid/openclaw"
+        profile.write_text(f"OPENCLAW_DATABASE_DSN={dsn}\nOTHER_PRIVATE_SETTING=fixture\n")
+        profile.chmod(0o600)
+        with patch.dict(m.os.environ, {}, clear=True), \
+                patch.object(m, "GATEWAY_DATABASE_ENV_FILE", profile), \
+                patch.object(m, "run_json", return_value={}) as run:
+            m.Gateway().call("sessions.list", {})
+            self.assertNotIn(dsn, run.call_args.args[0])
+            self.assertEqual(run.call_args.kwargs["env"], {"OPENCLAW_DATABASE_DSN": dsn})
+            self.assertNotIn("OPENCLAW_DATABASE_DSN", m.os.environ)
+            profile.chmod(0o644)
+            with self.assertRaisesRegex(m.MailError, "gateway_database_env_unavailable"):
+                m.Gateway().call("sessions.list", {})
+            with patch.dict(m.os.environ, {"OPENCLAW_DATABASE_DSN": dsn}):
+                m.Gateway().call("sessions.list", {})
+                self.assertIsNone(run.call_args.kwargs["env"])
+        profile.chmod(0o600)
+        link = profile.with_name("profile-link")
+        link.symlink_to(profile)
+        with patch.dict(m.os.environ, {}, clear=True), patch.object(m, "GATEWAY_DATABASE_ENV_FILE", link):
+            with self.assertRaisesRegex(m.MailError, "gateway_database_env_unavailable"):
+                m.gateway_cli_environment()
+
+    def test_unknown_context_requires_time_and_positive_receipt_without_resending(self):
+        self.complete([routing.msg(1, reply="<alpha@test.local>")])
+        db = self.db.db
+        with db:
+            db.execute("DELETE FROM effects WHERE kind='notify'")
+            db.execute("UPDATE effects SET status='unknown' WHERE kind='context'")
+        with patch.object(m.time, "monotonic", return_value=5):
+            self.assertEqual(self.db.dispatch_one(self.gw, self.tg, deadline=10)["status"], "deferred")
+            self.gw.find.assert_not_called()
+            self.gw.find.return_value = None
+            self.assertEqual(self.db.dispatch_one(self.gw, self.tg, deadline=12)["status"], "quiet")
+            self.assertEqual(db.execute("SELECT status FROM effects").fetchone()[0], "unknown")
+            self.gw.find.return_value = "confirmed-receipt"
+            self.assertEqual(self.db.dispatch_one(self.gw, self.tg, deadline=12)["status"], "reconciled")
+        self.assertEqual(tuple(db.execute("SELECT status,receipt FROM effects").fetchone()),
+                         ("sent", "confirmed-receipt"))
+        self.gw.inject.assert_not_called()
+        self.tg.send.assert_not_called()
 
     def test_poll_within_budget_still_services_ready_notify_and_preserves_cursor(self):
         self.complete([routing.msg(1, reply='<alpha@test.local>')])

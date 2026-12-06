@@ -48,6 +48,9 @@ CONTENT_ROOT = local_path("content_root", "state/mail-content")
 PROFILE_PATH = local_path("profile_path", "state/secrets/agent-mail.env")
 OPENCLAW_CONFIG = local_path("openclaw_config", "state/secrets/openclaw.json")
 CLI = CONFIG.get("openclaw_cli", "openclaw")
+GATEWAY_DATABASE_ENV_FILE = (
+    local_path("gateway_database_env_file", "") if CONFIG.get("gateway_database_env_file") else None
+)
 UI_BASE = CONFIG.get("control_ui_base", "https://control.example.invalid").rstrip("/")
 if not isinstance(CLI, str) or not CLI or not UI_BASE.startswith("https://"):
     raise ValueError("mail_settings_adapter_invalid")

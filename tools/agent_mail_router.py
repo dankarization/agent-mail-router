@@ -28,7 +28,7 @@ from zoneinfo import ZoneInfo
 
 ROOT = Path(__file__).resolve().parents[1]
 STATE = ROOT / "state/mail-routing"
-from agent_mail_settings import CLI, OPENCLAW_CONFIG, UI_BASE, destination
+from agent_mail_settings import CLI, GATEWAY_DATABASE_ENV_FILE, OPENCLAW_CONFIG, UI_BASE, destination
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from agent_mail_content import SENDERS, PRIMARY_SENDERS, CONTENT_ROOT, read_manifest, source_for
 from agent_mail_lifecycle import Ledger, record_error, fixed_code, COMPONENTS
@@ -187,9 +187,31 @@ def link(key):
     return UI_BASE + "/chat/" + parts[1] + "/~key/" + "/".join(parts[2:])
 
 
-def run_json(argv, timeout=6):
+def gateway_cli_environment():
+    """Load only the DSN for a Gateway CLI launched outside the service environment."""
+    if GATEWAY_DATABASE_ENV_FILE is None or os.environ.get("OPENCLAW_DATABASE_DSN"):
+        return None
     try:
-        p = subprocess.run(argv, capture_output=True, timeout=tick_timeout(timeout), check=False)
+        fd = os.open(GATEWAY_DATABASE_ENV_FILE, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as profile:
+            info = os.fstat(profile.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
+                raise ValueError
+            raw = profile.read(65537)
+        if len(raw) > 65536:
+            raise ValueError
+        lines = raw.decode("utf-8").splitlines()
+        values = [line.partition("=")[2] for line in lines if line.startswith("OPENCLAW_DATABASE_DSN=")]
+        if len(values) != 1 or not values[0].startswith(("postgresql://", "postgres://")) or "\x00" in values[0]:
+            raise ValueError
+    except (OSError, ValueError):
+        raise MailError("gateway_database_env_unavailable") from None
+    return {**os.environ, "OPENCLAW_DATABASE_DSN": values[0]}
+
+
+def run_json(argv, timeout=6, env=None):
+    try:
+        p = subprocess.run(argv, capture_output=True, timeout=tick_timeout(timeout), check=False, env=env)
         tick_checkpoint("command_result")
         if p.returncode:
             raise MailError("command_failed")
@@ -218,7 +240,8 @@ class Gateway:
                 raise MailError("delivery_budget_exhausted")
         rpc_ms = max(1, min(7000, int((timeout - 0.5) * 1000)))
         return run_json([CLI, "gateway", "call", method, "--params", canonical(params),
-                         "--timeout", str(rpc_ms), "--json"], timeout=timeout)
+                         "--timeout", str(rpc_ms), "--json"], timeout=timeout,
+                        env=gateway_cli_environment())
 
     def validate(self, route, target):
         result = self.call("sessions.list", {"search": target, "limit": 10})
@@ -791,6 +814,9 @@ class Store:
         if not row:
             uncertain = self.db.execute("SELECT * FROM effects WHERE status='unknown' AND kind='context' ORDER BY rowid LIMIT 1").fetchone()
             if uncertain:
+                # Defer this optional read when the CLI lacks time to start and query.
+                if deadline is not None and deadline - time.monotonic() < 6:
+                    return {"status": "deferred", "kind": "context"}
                 receipt = gateway.find(uncertain["target"], "MAIL-" + uncertain["id"])
                 tick_checkpoint("reconcile_result")
                 if receipt:
