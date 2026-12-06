@@ -61,6 +61,18 @@ class TriggerContractTest(unittest.TestCase):
         self.assertEqual(f.db.db.execute('SELECT count(*) FROM mail').fetchone()[0], 1)
         f.gw.inject.assert_not_called(); f.tg.send.assert_not_called()
 
+    def test_worker_owned_tick_preserves_terminal_main_deadline(self):
+        f = self.fixture
+        message = fixtures.msg(1, reply='<alpha@test.local>')
+        with patch.object(self.router.Store, 'ingest', side_effect=self.router.TickDeadline()), \
+                patch.object(self.router, 'record_error') as record:
+            rc, event = self.cli('tick', '--effects', snapshot=fixtures.snap([message]))
+        self.assertEqual((rc, event['error']), (1, 'runtime_deadline'))
+        self.assertEqual(f.db.get('cursor')['last_uid'], 0)
+        self.assertEqual(f.db.db.execute('SELECT count(*) FROM mail').fetchone()[0], 0)
+        record.assert_not_called()
+        f.gw.inject.assert_not_called(); f.tg.send.assert_not_called()
+
     def test_effects_tick_fired_batch_completion_retry_and_quiet(self):
         f = self.fixture
         message = fixtures.msg(1, reply='<alpha@test.local>')

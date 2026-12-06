@@ -79,6 +79,39 @@ class WatchdogTests(unittest.TestCase):
         self.w.observe(self.collect(), self.now+500)
         self.assertEqual(self.w.status()['incidents'], [])
 
+    def test_stale_error_counter_bump_after_blind_gap_is_not_a_new_incident(self):
+        # #53971: the observer was blind across a Gateway restart and the stored
+        # counter advanced for an occurrence that was already ~13h old when first
+        # seen. A stale bump must not open (and re-deliver) a fresh incident.
+        stale = self.now - 13 * 3600
+        self.baseline()
+        self.w.observe(self.snapshot(errors=[{'id': 'old', 'component': 'mail-monitor',
+                                              'occurrences': 9, 'last': stale, 'status': 'sent'}]), self.now)
+        out = self.w.observe(self.snapshot(errors=[{'id': 'old', 'component': 'mail-monitor',
+                                                    'occurrences': 10, 'last': stale, 'status': 'sent'}]), self.now+300)
+        self.assertEqual(out['incidents'], [])
+
+    def test_recent_error_counter_bump_still_opens_incident(self):
+        # A genuinely recent occurrence keeps the original runtime_failure path.
+        self.baseline()
+        self.w.observe(self.snapshot(errors=[{'id': 'new', 'component': 'mail-monitor',
+                                              'occurrences': 9, 'last': self.now, 'status': 'sent'}]), self.now)
+        out = self.w.observe(self.snapshot(errors=[{'id': 'new', 'component': 'mail-monitor',
+                                                    'occurrences': 10, 'last': self.now, 'status': 'sent'}]), self.now+300)
+        self.assertEqual(len(out['incidents']), 1)
+        self.assertEqual(out['incidents'][0]['origin'], 'new')
+        self.assertEqual(out['incidents'][0]['code'], 'runtime_failure')
+
+    def test_error_without_freshness_metadata_never_opens_incident(self):
+        # Missing freshness metadata fails closed: a counter bump alone cannot
+        # prove a recent occurrence, so it must not open an incident.
+        self.baseline()
+        self.w.observe(self.snapshot(errors=[{'id': 'n', 'component': 'mail-monitor',
+                                              'occurrences': 1, 'last': None, 'status': 'sent'}]), self.now)
+        out = self.w.observe(self.snapshot(errors=[{'id': 'n', 'component': 'mail-monitor',
+                                                    'occurrences': 2, 'last': None, 'status': 'sent'}]), self.now+300)
+        self.assertEqual(out['incidents'], [])
+
     def test_old_run_error_with_new_successful_trigger_is_healthy(self):
         self.job(lastRunAtMs=(self.now-90000)*1000, lastRunStatus='error',
                  lastTriggerEvalAtMs=(self.now-5)*1000, consecutiveErrors=0)
@@ -197,6 +230,25 @@ class WatchdogTests(unittest.TestCase):
         self.job(lastRunAtMs=(self.now+500)*1000,lastRunStatus='ok',consecutiveErrors=0)
         self.w.observe(self.collect(),self.now+501)
         self.assertIsNotNone(self.w.observe(self.collect(),self.now+1401)['incidents'][0]['closed'])
+
+    def test_expected_held_semantic_queue_and_unresolved_alert_do_not_repeat(self):
+        self.baseline()
+        self.ledger.error('mail-service', 'watchdog_unresolved', now=self.now+1)
+        held = {'version':1,'status':'held','outcome':'semantic_processing_unavailable'}
+        with sqlite3.connect(self.state/'mail.sqlite3') as db:
+            db.execute('INSERT INTO meta VALUES (?,?)', ('semantic_queue_v1:test', json.dumps(held)))
+        for offset in (302, 602, 902, 1202):
+            observed = self.collect(self.now+offset)
+            self.assertEqual(observed['errors'], [])
+            out = self.w.observe(observed, self.now+offset)
+            self.w.publish(self.ledger)
+            self.assertEqual(out['incidents'], [])
+        self.assertEqual(len(self.ledger.status()['errors']), 1)
+        self.assertEqual(self.ledger.status()['errors'][0]['code'], 'watchdog_unresolved')
+        self.assertEqual(self.ledger.status()['errors'][0]['occurrences'], 1)
+        with sqlite3.connect(self.state/'mail.sqlite3') as db:
+            self.assertEqual(json.loads(db.execute('SELECT value FROM meta WHERE key=?',
+                ('semantic_queue_v1:test',)).fetchone()[0]), held)
 
     def test_unknown_delivery_held_and_metadata_unchanged(self):
         with sqlite3.connect(self.state/'mail.sqlite3') as db:

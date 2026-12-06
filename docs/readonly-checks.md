@@ -79,3 +79,10 @@ adapted bytes. One separately authorized live smoke must name time/vantage;
 never label a fixture as live model selection. Removing scheduler instructions
 and restoring only changed helper bytes rolls back behavior; keep additive
 readonly state to retain no-retry claims. Do not restore old database snapshots.
+
+Before a direct `run` creates diagnostic state or calls the selector, it resolves
+each persisted mail route against the current operator-owned `state-dir/routes.json`,
+the same route map used by work admission. Missing, invalid, retired and
+`external_report_only` routes are ineligible; the EVENT marker or message From
+is not route authority. Keep router `--routes` aligned with this state-dir map.
+This is a policy snapshot for the run, not an atomic lock against later operator edits.

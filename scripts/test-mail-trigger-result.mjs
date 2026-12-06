@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 const adapter=fs.readFileSync(new URL('./mail-trigger-result.js',import.meta.url),'utf8');
 const parse=new Function('result',adapter+'\nreturn JSON.parse(output);');
-const event={fire:false,state:{cursor:{last_uid:114,uidvalidity:'1787300657'}}};
+const event={fire:false,state:{cursor:{last_uid:114,uidvalidity:'77'}}};
 const ok={status:'completed',exitCode:0,aggregated:JSON.stringify(event)};
 for (const r of [ok,{details:ok},{result:{details:ok}},{result:ok}]) assert.deepEqual(parse(r),event);
 // A synthetic fired event must retain the batch and state untouched for the

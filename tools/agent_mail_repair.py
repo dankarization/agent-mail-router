@@ -11,6 +11,7 @@ import json
 import re
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 # The deployed helpers carry an import prefix; both canonical and prefixed
@@ -54,6 +55,8 @@ def classify(payload):
     statuses = [i['status'] for i in items]
     if all(s in OK_STATUS for s in statuses):
         return 'ok', 'confirmed' if 'confirmed' in statuses else statuses[0]
+    if all(s == 'deferred' for s in statuses):
+        return 'deferred', 'deferred'
     if any(s in UNKNOWN_STATUS for s in statuses):
         return 'unknown', 'delegate_uncertain'
     return 'failed', 'delegate_rejected'
@@ -64,6 +67,10 @@ def run(argv, timeout=45):
     action = validate(argv)
     if action is None:
         return {'status': 'failed', 'code': 'repair_argv_rejected'}
+    if action == "dispatch":
+        if timeout <= 2:
+            return {"status": "deferred", "code": "repair_budget_exhausted"}
+        argv = [*argv, "--deadline-monotonic", str(time.monotonic() + timeout - 2)]
     try:
         process = subprocess.run(argv, capture_output=True, timeout=timeout)
     except subprocess.TimeoutExpired:

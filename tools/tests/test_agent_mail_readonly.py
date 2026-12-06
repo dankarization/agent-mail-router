@@ -12,6 +12,7 @@ from unittest.mock import Mock, patch
 
 import agent_mail_readonly as c
 import test_agent_mail_router as fixture
+import test_agent_mail_external as external_fixture
 
 
 class ReadonlyTests(unittest.TestCase):
@@ -31,7 +32,9 @@ class ReadonlyTests(unittest.TestCase):
         self.policy_patch = patch.object(c, 'POLICY', self.policy_path)
         self.policy_patch.start()
         m = fixture.m
-        self.routes = m.routes_at(fixture.ROOT / 'examples/routes.example.json')
+        self.routes_path = self.root / 'routes.json'
+        self.routes_path.write_text((fixture.ROOT / 'examples/routes.example.json').read_text())
+        self.routes = m.routes_at(self.routes_path)
         self.store = m.Store(self.root / 'mail.sqlite3', self.routes)
         self.store.bootstrap({'cursor': {'uidvalidity': '77', 'last_uid': 0}})
         self.message = fixture.msg(1, 'Cannot reach HP or VM 140. Blocker.', reply='<alpha@test.local>')
@@ -52,6 +55,85 @@ class ReadonlyTests(unittest.TestCase):
 
     def run_checks(self):
         return c.run(self.root, self.bid, selector=self.selector, connector=self.connector)
+
+    def outbound_batch(self, report_only):
+        state = self.root / ('outbound-report' if report_only else 'outbound-authorized')
+        state.mkdir()
+        cfg = external_fixture.config()
+        route = cfg['routes'][2]
+        if not report_only:
+            route.pop('intake_policy')
+        path = state / 'routes.json'
+        path.write_text(json.dumps(cfg))
+        store = fixture.m.Store(state / 'mail.sqlite3', fixture.m.routes_at(path))
+        self.addCleanup(store.db.close)
+        store.bootstrap({'cursor': {'uidvalidity': '77', 'last_uid': 0}})
+        message = fixture.msg(1, 'HP availability blocker', reply=external_fixture.OUT1)
+        store.ingest(fixture.snap([message]))
+        batch = store.batch()
+        row = store.db.execute('SELECT route,payload FROM mail WHERE key=?', (message['key'],)).fetchone()
+        self.assertEqual(row['route'], route['id'])
+        self.assertNotIn('intake_policy', json.loads(row['payload']))
+        return state, cfg, batch['batch_id']
+
+    def assert_no_diagnostic_effects(self, state, bid):
+        self.assertEqual(c.run(state, bid, selector=self.selector, connector=self.connector)['status'], 'ineligible')
+        self.assertFalse((state / 'readonly.sqlite3').exists())
+        self.selector.assert_not_called()
+        self.connector.assert_not_called()
+
+    def test_direct_run_known_sender_outbound_report_only_no_marker_no_claim(self):
+        state, _, bid = self.outbound_batch(report_only=True)
+        self.assert_no_diagnostic_effects(state, bid)
+
+    def test_route_current_policy_revoked_after_batch_no_claim(self):
+        state, cfg, bid = self.outbound_batch(report_only=False)
+        cfg['routes'][2]['intake_policy'] = 'external_report_only'
+        (state / 'routes.json').write_text(json.dumps(cfg))
+        self.assert_no_diagnostic_effects(state, bid)
+
+    def test_authorized_outbound_route_still_runs_selector_and_probe(self):
+        state, _, bid = self.outbound_batch(report_only=False)
+        self.selector.return_value = [{'key': '77:1', 'check_id': 'hp.tcp'}]
+        out = c.run(state, bid, selector=self.selector, connector=self.connector)
+        self.assertEqual(out['status'], 'terminal')
+        self.assertEqual(out['results'][0]['status'], 'tcp_reachable')
+        self.selector.assert_called_once()
+        self.connector.assert_called_once()
+
+    def test_mixed_batch_never_exposes_report_only_message_to_selector(self):
+        state = self.root / 'mixed'
+        state.mkdir()
+        cfg = external_fixture.config()
+        (state / 'routes.json').write_text(json.dumps(cfg))
+        store = fixture.m.Store(state / 'mail.sqlite3', fixture.m.routes_at(state / 'routes.json'))
+        self.addCleanup(store.db.close)
+        store.bootstrap({'cursor': {'uidvalidity': '77', 'last_uid': 0}})
+        allowed = fixture.msg(1, 'HP blocker', reply='<known@example.invalid>')
+        restricted = fixture.msg(2, 'HP private report', reply=external_fixture.OUT1)
+        store.ingest(fixture.snap([allowed, restricted]))
+        bid = store.batch()['batch_id']
+        self.selector.return_value = [{'key': '77:1', 'check_id': 'hp.tcp'}]
+        self.assertEqual(c.run(state, bid, selector=self.selector, connector=self.connector)['status'], 'terminal')
+        self.assertEqual([m['key'] for m in self.selector.call_args.args[0]], ['77:1'])
+        with c.ro(state / 'readonly.sqlite3') as db:
+            self.assertEqual([r[0] for r in db.execute('SELECT key FROM selection_mail')], ['77:1'])
+        self.connector.assert_called_once()
+
+    def test_missing_invalid_or_retired_current_route_fails_closed(self):
+        original = self.routes_path.read_text()
+        for invalid in (None, '{', json.dumps({'version': 999, 'routes': []}),
+                        json.dumps({'version': 1, 'routes': []})):
+            with self.subTest(invalid=invalid):
+                if invalid is None:
+                    self.routes_path.unlink(missing_ok=True)
+                else:
+                    self.routes_path.write_text(invalid)
+                self.assert_no_diagnostic_effects(self.root, self.bid)
+        self.routes_path.write_text(original)
+        self.store.db.execute('UPDATE mail SET route=NULL WHERE key=?', ('77:1',))
+        self.store.db.commit()
+        self.assert_no_diagnostic_effects(self.root, self.bid)
 
     def test_full_batch_selector_checker_complete_and_dispatch_quiet_hours(self):
         info = self.batch['topics'][0]['messages'][0]['readonly_checks']

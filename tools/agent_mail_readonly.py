@@ -57,7 +57,10 @@ def policy_at(path=None):
 
 def candidates(messages, policy):
     out = []
+    from agent_mail_content import SENDERS
     for msg in messages[:6]:
+        if msg.get("sender") not in SENDERS or msg.get("intake_policy") == "external_report_only":
+            continue
         if (msg.get('sender') not in policy['conditional_senders']
                 or not re.fullmatch(r'[0-9]{1,20}:[0-9]{1,20}', msg.get('key', ''))):
             continue
@@ -197,15 +200,26 @@ def validate_selection(value, allowed):
 def run(state_dir, batch, policy_path=None, selector=None, connector=None):
     started = time.monotonic()
     p = policy_at(policy_path)
+    # Use the same current operator-owned route map as work admission. Mail
+    # payloads and EVENT-only markers are not authority for diagnostic access.
+    from agent_mail_router import routes_at
+    try:
+        routes = routes_at(Path(state_dir) / 'routes.json')
+    except Exception:
+        return {'status': 'ineligible', 'results': []}
     with closing(ro(state_dir / 'mail.sqlite3')) as db:
         row = db.execute('SELECT keys_json,result FROM batches WHERE id=?', (batch,)).fetchone()
         if not row or row['result'] is not None:
             return {'status': 'not_pending', 'results': []}
         messages = []
         for key in json.loads(row['keys_json'])[:6]:
-            row = db.execute('SELECT payload FROM mail WHERE key=?', (key,)).fetchone()
-            if row:
-                messages.append(json.loads(row[0]))
+            row = db.execute('SELECT route,payload FROM mail WHERE key=?', (key,)).fetchone()
+            route = routes.get(row['route']) if row and row['route'] else None
+            if not route or route.get('intake_policy') == 'external_report_only':
+                continue
+            message = json.loads(row['payload'])
+            if isinstance(message, dict) and message.get('key') == key:
+                messages.append(message)
     allowed = candidates(messages, p)
     if not allowed:
         return {'status': 'ineligible', 'results': []}

@@ -14,6 +14,63 @@ m = routing.m
 w = observer.w
 
 
+class TriggerBudgetInvariantTests(unittest.TestCase):
+    """The scheduled headless trigger gives the whole tick a hard 30s wall clock.
+
+    Before #53971 the helper used a 27s in-process alarm while the trigger exec
+    used timeoutSeconds=28, so a slow tick exceeded the 30s evaluation deadline.
+    A slow evaluation was cancelled mid-flight; the outcome of individual
+    batches and cursors was not established. These assertions pin the intended
+    deadline ordering, which cannot prevent all host stalls.
+    """
+
+    HEADLESS_TRIGGER_WALL_CLOCK_SECONDS = 30
+    # Backstop only: the alarm must win and return the helper's own JSON first.
+    TRIGGER_EXEC_TIMEOUT_SECONDS = 19
+    POST_CHILD_OVERHEAD_SECONDS = 9
+
+    def test_alarm_fires_strictly_inside_trigger_wall_clock(self):
+        self.assertLess(m.TICK_ALARM_SECONDS, self.HEADLESS_TRIGGER_WALL_CLOCK_SECONDS)
+        # Leave room for process spawn, the native exec await, result projection
+        # and Code Mode resume/teardown (~9s observed after the child exits).
+        self.assertGreaterEqual(
+            self.HEADLESS_TRIGGER_WALL_CLOCK_SECONDS - m.TICK_ALARM_SECONDS,
+            self.POST_CHILD_OVERHEAD_SECONDS)
+
+    def test_bounded_phases_fit_inside_the_alarm(self):
+        for value in (m.TICK_POLL_TIMEOUT_SECONDS, m.TICK_DELIVERY_SECONDS,
+                      m.TICK_DISPOSE_SECONDS, m.TICK_SEEN_SECONDS):
+            self.assertLess(value, m.TICK_ALARM_SECONDS)
+        self.assertLessEqual(m.TICK_DELIVERY_SECONDS, m.TICK_ALARM_SECONDS - 2)
+        self.assertLessEqual(m.TICK_DISPOSE_SECONDS, m.TICK_ALARM_SECONDS - 2)
+
+    def test_trigger_exec_timeout_is_a_backstop_above_the_alarm(self):
+        # The helper alarm must win: the router exits with its own durable
+        # fail-closed JSON before the scheduler-side exec timeout can kill it.
+        # The exec timeout is only a backstop if the router itself hangs.
+        self.assertGreater(self.TRIGGER_EXEC_TIMEOUT_SECONDS, m.TICK_ALARM_SECONDS)
+        self.assertLess(self.TRIGGER_EXEC_TIMEOUT_SECONDS,
+                        self.HEADLESS_TRIGGER_WALL_CLOCK_SECONDS)
+        # Even in the backstop case the exec timeout plus the post-child overhead
+        # must still settle inside the trigger wall clock.
+        self.assertLessEqual(
+            self.TRIGGER_EXEC_TIMEOUT_SECONDS + self.POST_CHILD_OVERHEAD_SECONDS,
+            self.HEADLESS_TRIGGER_WALL_CLOCK_SECONDS)
+
+    def test_budget_env_override_rejects_non_positive_or_non_numeric(self):
+        with patch.dict(m.os.environ, {'MAIL_ROUTER_TICK_TEST': '0'}):
+            with self.assertRaises(m.MailError):
+                m._budget_env('MAIL_ROUTER_TICK_TEST', 24)
+        with patch.dict(m.os.environ, {'MAIL_ROUTER_TICK_TEST': 'nope'}):
+            with self.assertRaises(m.MailError):
+                m._budget_env('MAIL_ROUTER_TICK_TEST', 24)
+        with patch.dict(m.os.environ, {'MAIL_ROUTER_TICK_TEST': '12'}):
+            self.assertEqual(m._budget_env('MAIL_ROUTER_TICK_TEST', 24), 12)
+        with patch.dict(m.os.environ, {}, clear=False):
+            m.os.environ.pop('MAIL_ROUTER_TICK_TEST', None)
+            self.assertEqual(m._budget_env('MAIL_ROUTER_TICK_TEST', 24), 24)
+
+
 class DeliveryProgressTests(unittest.TestCase):
     setUp = routing.RoutingTests.setUp
     tearDown = routing.RoutingTests.tearDown
@@ -40,23 +97,52 @@ class DeliveryProgressTests(unittest.TestCase):
         self.assertEqual(code, 0, output.getvalue())
         return json.loads(output.getvalue())
 
-    def test_poll_19s_still_services_ready_notify_and_preserves_cursor_receipts(self):
+    def test_slow_validation_respects_shared_deadline_before_intent(self):
+        self.complete([routing.msg(1, reply="<beta@test.local>")])
+        now = [0.0]
+        calls = []
+        def bounded(argv, timeout=6):
+            calls.append((argv[3], timeout))
+            now[0] += min(6, timeout)
+            if timeout < 6:
+                raise m.MailError("command_failed_or_timeout")
+            return {"sessions": [{"key": self.routes["beta"]["parent"]}]}
+        with patch.object(m.time, "monotonic", side_effect=lambda: now[0]), patch.object(m, "run_json", side_effect=bounded):
+            out = self.db.dispatch_one(m.Gateway(11), self.tg, lambda: routing.NIGHT, deadline=11)
+        self.assertEqual(out["status"], "deferred")
+        self.assertEqual([x[0] for x in calls], ["sessions.list"])
+        self.assertEqual(self.db.db.execute("SELECT status FROM effects ORDER BY rowid LIMIT 1").fetchone()[0], "pending")
+
+    def test_poll_within_budget_still_services_ready_notify_and_preserves_cursor(self):
         self.complete([routing.msg(1, reply='<alpha@test.local>')])
         for _ in range(2):
             self.db.dispatch_one(self.gw, self.tg, lambda: routing.NIGHT)
         before = [tuple(r) for r in self.db.db.execute("SELECT id,receipt FROM effects WHERE status='sent'")]
         cursor = self.db.get('cursor')
-        out = self.tick(poll_seconds=19)
+        out = self.tick(poll_seconds=12)
         self.assertEqual(out['dispatch'][0], {'kind': 'notify', 'status': 'sent'})
         self.tg.send.assert_called_once()
         self.assertEqual(self.db.get('cursor'), cursor)
         for row in before:
             self.assertIn(row, [tuple(r) for r in self.db.db.execute('SELECT id,receipt FROM effects')])
 
+    def test_poll_past_delivery_budget_but_within_tick_preserves_pending_notify(self):
+        # A poll that exhausts delivery budget but fits the global budget must leave the
+        # effect pending and still return existing batch/cursor (exit 0), so
+        # the trigger never hits its wall clock and cancels the tick mid-flight.
+        self.complete([routing.msg(1, reply='<alpha@test.local>')])
+        self.db.dispatch_one(self.gw, self.tg, lambda: routing.NIGHT)
+        self.tg.send.reset_mock()
+        out = self.tick(poll_seconds=m.TICK_DELIVERY_SECONDS + 0.25)
+        self.assertEqual(out['dispatch'], [])
+        self.tg.send.assert_not_called()
+        self.assertEqual(self.db.db.execute(
+            "SELECT status FROM effects WHERE kind='notify'").fetchone()[0], 'pending')
+
     def test_seven_second_context_still_reaches_notify_in_same_tick(self):
         # beta has one context; validation occurs on both context and notify.
         self.complete([routing.msg(1, reply='<beta@test.local>')])
-        out = self.tick(context_seconds=7)
+        out = self.tick(context_seconds=5)
         self.assertEqual(out['dispatch'][:2], [{'kind': 'context', 'status': 'sent'},
                                              {'kind': 'notify', 'status': 'sent'}])
         self.tg.send.assert_called_once()

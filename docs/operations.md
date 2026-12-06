@@ -44,8 +44,7 @@ classification or routes to bypass a conflict. Prose-only contradictions cannot 
 reliably detected here; the winning result remains authoritative and the ignored
 candidate is explicitly reported instead of silently replacing it.
 
-Concurrent complete CLIs wait for the existing runtime lock within the 27-second
-command deadline; other commands retain their nonblocking lock policy. Independent
+Concurrent complete CLIs wait for the existing runtime lock within the bounded command deadline; other commands retain their nonblocking lock policy. Independent
 Store connections serialize the first-result check and commit. Database contention
 beyond the storage timeout/deadline is still a real operational error.
 
@@ -79,12 +78,29 @@ reported in `dispatch`, with top-level `status=degraded` (exit 0). The admitted
 `fire`, `batch` and authoritative `state.cursor` are still returned; callers must
 process them even when delivery is degraded. This is not a successful-delivery
 claim. Polling, storage, deadline and unexpected runtime failures remain errors.
-In the fully worker-owned mode, tick uses a 16-second internal alarm to leave a
-margin before the existing reported 19-second exec boundary; this does not prove
-cold-start, cleanup or real network latency. The following 27-second budget
-and delivery behavior describe legacy mode. Gateway calls there retain a 7-second
-RPC ceiling and 10-second process ceiling. After polling, tick shares its remaining budget with routing delivery until
-second 25, leaving two seconds before the unchanged 27-second alarm. Validation
+In fully worker-owned mode the tick uses a 16-second internal deadline; the following defaults apply to legacy mode. Real startup and cleanup latency remain unverified.
+Gateway calls retain a 7-second RPC ceiling and 10-second process ceiling.
+The scheduled headless trigger gives one tick a hard 30-second wall clock
+(`HEADLESS_TRIGGER_WALL_CLOCK_MS`). The helper therefore bounds itself strictly
+inside that window: an 18-second in-process alarm, a 15-second snapshot poll,
+delivery shared until second 15 and disposal/error dispatch until second 13,
+leaving margin for process spawn, result projection, Code Mode resume/teardown
+and status publication (~9 seconds observed after the child exits).
+The scheduler-side trigger exec keeps a `timeoutSeconds=19` backstop just above
+the alarm, so the helper normally has time to return its durable fail-closed JSON before the
+exec backstop. Host stalls can still prevent timely settlement. With the former
+27-second alarm and 28-second exec timeout, a slow evaluation was observed to
+hit the wall clock and be cancelled mid-flight (`failurePhase=bridge`,
+`failureCode=tool_error`); that observation does not establish historical batch
+or cursor loss. The ordering (alarm < exec timeout < wall clock,
+with at least ~9 seconds of post-child overhead reserved) is pinned by
+`test_agent_mail_delivery_progress.TriggerBudgetInvariantTests`. All five bounds
+are overridable for a task-scoped re-tune via `MAIL_ROUTER_TICK_ALARM_SECONDS`,
+`MAIL_ROUTER_POLL_TIMEOUT_SECONDS`, `MAIL_ROUTER_TICK_DELIVERY_SECONDS`,
+`MAIL_ROUTER_TICK_DISPOSE_SECONDS` and `MAIL_ROUTER_TICK_SEEN_SECONDS`; the
+alarm must stay below the exec timeout, which must stay below the trigger wall
+clock.
+Validation
 gets at most half the remaining budget so the delivery call has time left;
 process/RPC timeouts are shortened accordingly. Budget exhaustion before intent
 leaves pending, not unknown; uncertain post-intent results remain held. Telegram
@@ -113,7 +129,10 @@ outbound delivery; that is not proof of user receipt.
 
 Thread Message-ID identity wins over task references, then general fallback if
 explicitly configured and safe. Generic topic words do not establish identity.
-Unknown senders cannot acquire anchors, create batches or cause delivery.
+Unknown senders cannot acquire anchors or execution/diagnostic capabilities.
+New external mail can enter report-only batches: verified operator-registered
+outgoing IDs select an origin, otherwise only the configured general fallback
+is eligible. Task keywords alone do not select a task for external mail.
 Changing routes cannot reroute already classified/delivered summaries.
 
 Context is validated/serviced before notification, detecting an absent technical
@@ -126,7 +145,8 @@ unchanged. Multiple unavailable contexts still create at most one notification.
 Notifications run only from 10:00 through 23:59 in Asia/Tbilisi, including the last
 transport-time gate. Context can run at night. Available-route targets and receipts
 are unchanged by fallback. A notification that is sent, inflight, unknown or
-rejected is not copied to general.
+rejected is not copied to general. An external task report is held when its exact
+destination is unavailable; destination failure cannot widen its audience.
 
 Telegram has no idempotent sendMessage. An uncertain ACK is held `unknown`;
 interrupted routing intent becomes unknown on Store reopen. Neither is blindly
@@ -148,8 +168,12 @@ not invent receipt strings or delete rows to force retry.
 `agent_mail_content.py` provides `prepare`, `status`, `handoff`,
 `accept`, `read` and `seen`. Prepare and Seen require explicit individual keys;
 no implicit historical backfill. Acquisition uses EXAMINE/BODY.PEEK and does not
-mark mail read. Unknown-source preparation requires explicit review and never
-promotes sender trust.
+mark mail read. Exact runtime-admitted report-only rows permit preparation and
+Seen eligibility checks without --include-unknown; the stored row and operator
+configuration, not a mail-provided policy flag, establish this reading boundary.
+Other unknown-source preparation still requires explicit review and never
+promotes sender trust. Seen application still requires full read proof plus an
+accepted summary; reporting or screening alone cannot establish either.
 
 Limits include 64 MiB EML, 24 MiB decoded part, 16 MiB text per part, 256 MIME
 nodes, 24,000 characters per read, 1 GiB physical content store, 180-second worker
@@ -207,3 +231,34 @@ not `check-analyze`. Resolve `--scheduler-db` and `--store-key` from the actual
 cron row; the latter is a stored identity and need not name an existing JSON file.
 Prove deployed sibling imports and run `check` against scratch mail/lifecycle
 copies before preparing activation. Keep live repair/analysis admission unchanged.
+
+## Bounded completion and dispatch
+
+`complete` uses a 12-second internal alarm. A committed batch is authoritative even
+if independent Seen admission fails. After an interrupted or nonzero completion,
+query `batch-status --batch BATCH_ID`: `completed` includes the accepted result
+digest and is terminal; `pending` permits a controlled retry of the same result.
+The status query opens SQLite read-only and does not recover or send effects.
+Never infer delivery from completion or retry an unknown delivery.
+
+Watchdog repair passes a monotonic absolute deadline inside its process timeout;
+dispatch reserves time to persist and return. A read-only validation timeout or
+insufficient pre-intent budget defers without sending. After durable send intent,
+an ambiguous outcome remains unknown until positive reconciliation. These limits
+do not fix independent Gateway storage or scheduler delays.
+
+## Source and deployment mapping
+
+This tree combines the portable external report-only intake with optional work,
+watchdog and repair source. The portable `tools/agent_mail_*.py` names and
+`agent_mail_settings.py` configuration are not byte-identical to an installation
+using `syncopia_agent_mail_*.py` and deployment-specific imports or settings.
+Review the complete installed/portable diff and an explicit module mapping before
+any deployment; do not copy example policy or overwrite state. No runtime policy,
+route, ledger, cursor or receipt is included in the source manifest.
+
+A summarizer integration must constrain its runner to prepare, read, intake,
+complete and batch-status operations. After an uncertain completion it queries
+the same batch ID and stops on a committed result; it does not launch free-form
+workspace diagnostics or infer delivery. This repository supplies the status
+operation but does not change or enforce an existing scheduler's instructions.

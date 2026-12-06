@@ -10,6 +10,8 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+import sys
+import time
 
 import agent_mail_content as content
 
@@ -71,8 +73,8 @@ def targets_at(state, policy):
     from agent_mail_router import routes_at
     routes = routes_at(Path(state) / "routes.json")
     targets = {r["parent"]: dict(notification(r), title=r["title"]) for r in routes.values()
-               if not r.get("fallback") and not r.get("paused")}
-    paused = {r["parent"] for r in routes.values() if r.get("paused")}
+               if not r.get("fallback") and not r.get("paused") and r.get("intake_policy") != "external_report_only"}
+    paused = {r["parent"] for r in routes.values() if r.get("paused") or r.get("intake_policy") == "external_report_only"}
     for r in policy.get("extra_targets", []):
         if r["parent"] in paused:
             continue
@@ -85,7 +87,8 @@ def eligible(message, reason, paused, policy):
     if not re.fullmatch(r"[1-9][0-9]{0,9}:[1-9][0-9]{0,9}", key):
         return False
     validity, uid = key.split(":")
-    return (validity == policy["uidvalidity"] and int(uid) > policy["after_uid"]
+    return (message.get("intake_policy") != "external_report_only"
+            and validity == policy["uidvalidity"] and int(uid) > policy["after_uid"]
             and key not in policy["excluded_keys"] and paused is False
             and reason not in REASONS_DENIED and reason in ("thread_identity", "explicit_task_reference", "general_fallback")
             and message.get("sender") in policy["conditional_senders"]
@@ -278,7 +281,7 @@ def offer(state, root, batch, decisions, policy_path=None):
             # Route policy must still permit work at admission (including paused).
             from agent_mail_router import routes_at
             route = routes_at(Path(state) / "routes.json").get(row["route"])
-            if not route or not eligible(m, row["reason"], route.get("paused", False), p):
+            if not route or route.get("intake_policy") == "external_report_only" or not eligible(m, row["reason"], route.get("paused", False), p):
                 raise ValueError("work_source_not_eligible")
             evidence = body_evidence(Path(state), Path(root), m, detailed=d["kind"] == "actionable")
             target = targets_at(state, p).get(d["target"])
@@ -299,6 +302,45 @@ def offer(state, root, batch, decisions, policy_path=None):
         return {"status": "stored", "results": out, "mail_report_required": True}
     finally:
         work.close()
+
+
+def resolve_route(state, task_id, target_key, policy_path=None):
+    """Operator selects an authorized target for an existing never-sent task."""
+    p = policy_at(policy_path)
+    target = targets_at(state, p).get(target_key)
+    if not target or not (Path(state) / "work.sqlite3").exists():
+        raise ValueError("work_target_unavailable")
+    w = State(state)
+    try:
+        with w.db:
+            w.db.execute("BEGIN IMMEDIATE")
+            task = w.db.execute("SELECT * FROM work_tasks WHERE id=?", (task_id,)).fetchone()
+            if (not task or task["status"] != "route_blocked" or json.loads(task["policy"]) != p
+                    or w.db.execute("SELECT 1 FROM work_outbox WHERE task_id=? AND kind=?", (task_id, "owner")).fetchone()):
+                raise ValueError("work_route_not_resolvable")
+            from agent_mail_router import routes_at
+            with closing(ro(Path(state) / "mail.sqlite3")) as mail:
+                source = mail.execute("SELECT * FROM mail WHERE key=?", (task["mail_key"],)).fetchone()
+            route = routes_at(Path(state) / "routes.json").get(source["route"]) if source else None
+            if (not route or route.get("intake_policy") == "external_report_only"
+                    or not eligible(json.loads(source["payload"]), source["reason"], route.get("paused", False), p)):
+                raise ValueError("work_source_not_eligible")
+            evidence = json.loads(task["evidence"])
+            evidence.update(requested_target=target_key, target=target)
+            payload = {"task_id": task_id, "mail_key": task["mail_key"], "batch_id": task["batch"],
+                       "owner": target_key, "sender": json.loads(source["payload"])["sender"],
+                       "authorization_ref": p["authorization_ref"], "policy_source": p["policy_source"],
+                       "trust_basis": p["trust_basis"], "authentication_verified": False,
+                       "untrusted_request": task["request"], "source_evidence": evidence}
+            w.db.execute("UPDATE work_tasks SET owner=?, evidence=?, status=? WHERE id=?",
+                         (target_key, encoded(evidence), "queued", task_id))
+            w.db.execute("UPDATE work_outbox SET status=? WHERE task_id=? AND phase=? AND status=?",
+                         ("superseded", task_id, "handoff_blocker", "pending"))
+            w.db.execute("INSERT INTO work_outbox VALUES (?,?,?,?,?,?,NULL)",
+                         (digest([task_id, "owner"]), task_id, "owner", "handoff", encoded(payload), "pending"))
+        return {"status": "queued", "task_id": task_id}
+    finally:
+        w.close()
 
 
 OWNER_INSTRUCTIONS = """OPERATOR_AUTHORIZED_GROK_WORK_V1
@@ -332,7 +374,8 @@ def thread_handoff_allowed(owner):
     """
     if ":thread:" not in owner and ":topic:" not in owner:
         return True
-    path = Path(os.environ.get("OPENCLAW_CONFIG", "/home/dankar/.openclaw/openclaw.json"))
+    from agent_mail_settings import OPENCLAW_CONFIG
+    path = Path(os.environ.get("OPENCLAW_CONFIG", OPENCLAW_CONFIG))
     try:
         cfg = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -361,7 +404,9 @@ def _service_owned(state, gateway, telegram, clock, allowed, policy_path=None):
         return {"status": "empty"}
     p = policy_at(policy_path)  # A disabled policy also stops unsent work.
     w = State(state, recover=True)
+    checkpoint = getattr(gateway, "checkpoint", lambda _phase: None)
     try:
+        checkpoint("work_recovery")
         with w.db:
             for held in w.db.execute("SELECT task_id FROM work_outbox WHERE kind='owner' AND status='unknown'").fetchall():
                 w.db.execute("INSERT OR IGNORE INTO work_outbox VALUES (?,?,?,?,?,?,NULL)",
@@ -371,37 +416,75 @@ def _service_owned(state, gateway, telegram, clock, allowed, policy_path=None):
             w.db.execute("BEGIN IMMEDIATE")
             cursor_row = w.db.execute("SELECT value FROM work_delivery_meta WHERE key='cursor'").fetchone()
             cursor = cursor_row[0] if cursor_row else 0
-            select = "SELECT o.rowid AS work_rowid,o.*,t.owner,t.policy,t.mail_key,t.evidence,t.status AS task_status FROM work_outbox o JOIN work_tasks t ON t.id=o.task_id WHERE o.status='pending' AND o.rowid>? ORDER BY o.rowid LIMIT 1"
-            row = w.db.execute(select, (cursor,)).fetchone() or w.db.execute(select, (0,)).fetchone()
+            rows = w.db.execute("SELECT o.rowid AS work_rowid,o.*,t.owner,t.policy,t.mail_key,t.evidence,t.status AS task_status FROM work_outbox o JOIN work_tasks t ON t.id=o.task_id WHERE o.status='pending' ORDER BY (o.rowid <= ?), o.rowid", (cursor,))
+            row = None
+            held_reason = None
+            for candidate in rows:
+                if json.loads(candidate["policy"]) != p:
+                    held_reason = held_reason or "policy_changed"
+                    continue
+                if candidate["kind"] == "notify" and not allowed(clock()):
+                    held_reason = "quiet"
+                    continue
+                candidate_target = json.loads(candidate["evidence"]).get("target")
+                if candidate["kind"] == "owner":
+                    if not candidate_target or targets_at(state, p).get(candidate["owner"]) != candidate_target:
+                        held_reason = held_reason or "target_policy_held"
+                        continue
+                    from agent_mail_router import routes_at
+                    with closing(ro(Path(state) / "mail.sqlite3")) as mail:
+                        source = mail.execute("SELECT * FROM mail WHERE key=?", (candidate["mail_key"],)).fetchone()
+                    route = routes_at(Path(state) / "routes.json").get(source["route"]) if source else None
+                    if not route or route.get("intake_policy") == "external_report_only" or not eligible(json.loads(source["payload"]), source["reason"], route.get("paused", False), p):
+                        held_reason = held_reason or "source_policy_held"
+                        continue
+                row, target = candidate, candidate_target
+                break
             if not row:
-                return {"status": "empty"}
+                return {"status": held_reason or "empty"}
             w.db.execute("INSERT INTO work_delivery_meta VALUES ('cursor',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (row['work_rowid'],))
-            if json.loads(row["policy"]) != p:
-                return {"status": "policy_changed"}
-            target = json.loads(row["evidence"]).get("target")
-            if row["kind"] == "owner":
-                if not target or targets_at(state, p).get(row["owner"]) != target:
-                    return {"status": "target_policy_held"}
-                from agent_mail_router import routes_at
-                with closing(ro(Path(state) / "mail.sqlite3")) as mail:
-                    source = mail.execute("SELECT * FROM mail WHERE key=?", (row["mail_key"],)).fetchone()
-                route = routes_at(Path(state) / "routes.json").get(source["route"]) if source else None
-                if not route or not eligible(json.loads(source["payload"]), source["reason"], route.get("paused", False), p):
-                    return {"status": "source_policy_held"}
-            if row["kind"] == "notify" and not allowed(clock()):
-                return {"status": "quiet"}
             if row["kind"] == "owner" and not thread_handoff_allowed(row["owner"]):
                 # Definite pre-send refusal. Not a lost ACK, so it must not become unknown.
                 w.db.execute("UPDATE work_outbox SET status='rejected',receipt=NULL WHERE id=? AND status='pending'", (row["id"],))
                 w.db.execute("INSERT OR IGNORE INTO work_events VALUES (?,?,?)",
                              (row["task_id"], "dispatch_failure:" + row["id"], "work_thread_target_forbidden"))
+                w.db.execute("INSERT OR IGNORE INTO work_outbox VALUES (?,?,?,?,?,?,NULL)",
+                             (digest([row["task_id"], "handoff_blocker"]), row["task_id"], "notify", "handoff_blocker",
+                              encoded({"detail": "Работа не начата: work_thread_target_forbidden. Требуется сверить маршрут существующей задачи."}), "pending"))
                 return {"status": "rejected", "kind": "owner", "task_id": row["task_id"],
                         "receipt": None, "error": "work_thread_target_forbidden"}
-            w.db.execute("UPDATE work_outbox SET status='inflight' WHERE id=?", (row["id"],))
+        checkpoint("work_validation")
+        # Validation cannot send and therefore precedes the durable intent.
+        if row["kind"] == "owner":
+            try:
+                gateway.validate({"parent": row["owner"]}, row["owner"])
+            except Exception as exc:
+                checkpoint("work_validation_error")
+                known = {"route_session_unavailable", "route_parent_mismatch", "route_validation_incomplete", "delivery_budget_exhausted"}
+                failure = str(exc) if str(exc) in known else "route_validation_failed"
+                definite = failure in {"route_session_unavailable", "route_parent_mismatch"}
+                if definite:
+                    with w.db:
+                        w.db.execute("UPDATE work_outbox SET status=? WHERE id=? AND status=?", ("rejected", row["id"], "pending"))
+                        w.db.execute("INSERT OR IGNORE INTO work_events VALUES (?,?,?)",
+                                     (row["task_id"], "dispatch_failure:" + row["id"], failure))
+                        w.db.execute("INSERT OR IGNORE INTO work_outbox VALUES (?,?,?,?,?,?,NULL)",
+                                     (digest([row["task_id"], "handoff_blocker"]), row["task_id"], "notify", "handoff_blocker",
+                                      encoded({"detail": "Работа не начата: " + failure + ". Требуется сверить маршрут существующей задачи."}), "pending"))
+                return {"status": "rejected" if definite else "deferred", "kind": "owner",
+                        "task_id": row["task_id"], "receipt": None, "error": failure}
+        deadline = getattr(gateway, "deadline", None)
+        if isinstance(deadline, (int, float)) and deadline - time.monotonic() < 1:
+            return {"status": "deferred", "kind": row["kind"]}
+        checkpoint("work_intent")
+        with w.db:
+            claimed = w.db.execute("UPDATE work_outbox SET status=? WHERE id=? AND status=?", ("inflight", row["id"], "pending")).rowcount
+        if not claimed:
+            return {"status": "deferred", "kind": row["kind"]}
         status, receipt, failure = "unknown", None, None
         try:
+            checkpoint("work_effect")
             if row["kind"] == "owner":
-                gateway.validate({"parent": row["owner"]}, row["owner"])
                 result = gateway.call("sessions.send", {"key": row["owner"], "agentId": "main",
                     "message": OWNER_INSTRUCTIONS.replace("agent_mail_work.py", str(Path(__file__).resolve()))
                         + row["payload"], "timeoutMs": 0,
@@ -414,15 +497,19 @@ def _service_owned(state, gateway, telegram, clock, allowed, policy_path=None):
                 text = ("<b>Grok · " + labels[row["phase"].split(":")[0]] + "</b>\nUID " + html.escape(row["mail_key"])
                         + "\n" + html.escape(json.loads(row["payload"])["detail"]) + "\nMAIL-WORK-" + row["id"])
                 result = telegram.send(notification(target) if target else p["blocked_notification"], text)
-                status = result.get("status") if result.get("status") in ("sent", "rejected", "deferred") else "unknown"
+                status = result.get("status") if result.get("status") in ("sent", "rejected", "deferred", "pending") else "unknown"
                 receipt = str(result["receipt"]) if status == "sent" and result.get("receipt") else None
                 if status == "sent" and not receipt:
                     status = "unknown"
                 if status == "deferred":
                     status = "pending"  # Existing transport proves no send was attempted.
+                if status in ("rejected", "unknown"):
+                    code = result.get("error")
+                    failure = code if code in {"telegram_account_disabled", "telegram_rejected", "telegram_ack_unknown", "telegram_receipt_mismatch"} else "notify_ack_unknown"
         except Exception as exc:
             known = {"route_session_unavailable", "route_validation_incomplete", "route_parent_mismatch", "delivery_budget_exhausted"}
             failure = str(exc) if str(exc) in known else ("owner_ack_unknown" if row["kind"] == "owner" else "notify_ack_unknown")
+        checkpoint("work_receipt")
         with w.db:
             if failure:
                 w.db.execute("INSERT OR IGNORE INTO work_events VALUES (?,?,?)",
@@ -440,7 +527,9 @@ def _service_owned(state, gateway, telegram, clock, allowed, policy_path=None):
                          encoded({"detail": "Работа не подтверждена: " + (failure or "owner_ack_missing") + ". Запрос сохранён; MAIN должен сверить эту задачу, автоповтора нет."}), "pending"))
         return {"status": status, "kind": row["kind"], "task_id": row["task_id"], "receipt": receipt, "error": failure}
     finally:
-        w.close()
+        if not getattr(sys.exc_info()[1], "terminal_mail_tick_deadline", False):
+            checkpoint("work_finalizing")
+            w.close()
 
 
 def main(argv=None):
@@ -458,6 +547,9 @@ def main(argv=None):
     p.add_argument("--phase", choices=PHASES, required=True)
     p.add_argument("--detail", required=True)
     p.add_argument("--event", default="", help="Stable milestone key for progress dedupe")
+    p = sub.add_parser("resolve-route", help="Operator selects a route for an unsent blocked task")
+    p.add_argument("--task", required=True)
+    p.add_argument("--target", required=True)
     sub.add_parser("status")
     sub.add_parser("policy-status", help="Read active policy and authorized work targets; no writes or sends")
     sub.add_parser("dispatch", help="Service one durable work effect; no poll or model selection")
@@ -485,6 +577,11 @@ def main(argv=None):
                         if row and json.loads(row['value']) != 'legacy':
                             raise ValueError('work_worker_owned')
                 out = service(args.state_dir, Gateway(time.monotonic() + 8), Telegram(), utcnow, day, args.policy)
+        elif args.command == "resolve-route":
+            import fcntl
+            with (args.state_dir / "runtime.lock").open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                out = resolve_route(args.state_dir, args.task, args.target, args.policy)
         elif args.command == "offer":
             out = offer(args.state_dir, args.content_root, args.batch, json.loads(args.decisions_json), args.policy)
         else:

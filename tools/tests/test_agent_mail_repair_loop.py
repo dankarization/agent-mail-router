@@ -108,6 +108,25 @@ class RepairTests(WatchdogTests):
             self.assertEqual(db.execute("SELECT count(*) FROM effects WHERE status='pending'").fetchone()[0], 1)
         self.assertEqual(self.ledger.status()['errors'], [])
 
+    def test_watchdog_short_dispatch_budget_defers_without_child_or_intent(self):
+        from unittest.mock import patch
+        import agent_mail_repair as executor
+        self.w.enable_repair(['dispatch_pending_effect'], self.now)
+        self.open_incident('mail-delivery', 'mail-delivery_overdue')
+        with sqlite3.connect(self.state / 'mail.sqlite3') as db:
+            db.execute("INSERT INTO effects VALUES ('e1','context','pending','t',NULL,'s')")
+        with patch.object(w.time, 'monotonic', return_value=100), patch.object(executor.subprocess, 'run') as launch:
+            out = self.w.repair(self.now, executor.run, budget=2)
+        self.assertEqual((out['status'], out['code']), ('deferred', 'repair_budget_exhausted'))
+        launch.assert_not_called()
+        with sqlite3.connect(self.state / 'mail.sqlite3') as db:
+            self.assertEqual(db.execute("SELECT status FROM effects WHERE id='e1'").fetchone()[0], 'pending')
+        self.assertEqual(self.w.status()['repairs'][0]['outcome'], 'deferred')
+        self.assertEqual(self.w.repair(self.now + 1, self.runner([]))['status'], 'idle')
+        calls = []
+        self.assertEqual(self.w.repair(self.now + 400, self.runner(calls))['status'], 'ok')
+        self.assertEqual(len(calls), 1)
+
     def test_unknown_outcome_is_never_retried(self):
         self.w.enable_repair(['apply_seen_once'], self.now)
         self.open_incident('mail-seen', 'mail-seen_held')
@@ -206,8 +225,30 @@ class ExecutorBoundaryTests(unittest.TestCase):
         self.assertEqual(self.r.validate([self.python, 'tools/agent_mail_router.py', '--state-dir', state, 'dispatch']), 'dispatch')
         self.assertEqual(self.r.validate([self.python, 'syncopia_agent_mail_router.py', '--state-dir', state, 'dispatch']), 'dispatch')
         self.assertEqual(self.r.validate([self.python, 'agent_mail_content.py', '--state-dir', state, 'seen', '--key', '77:9', '--apply']), 'seen')
-        self.assertEqual(self.r.validate([self.python, 'syncopia_agent_mail_content.py', '--state-dir', state, 'seen', '--key', '1787300657:1042', '--apply']), 'seen')
+        self.assertEqual(self.r.validate([self.python, 'syncopia_agent_mail_content.py', '--state-dir', state, 'seen', '--key', '77:1042', '--apply']), 'seen')
         self.assertEqual(self.r.validate([self.python, 'agent_mail_router.py', '--state-dir', prefix, 'dispatch']), 'dispatch')
+
+    def test_dispatch_short_budget_defers_without_starting_subprocess(self):
+        from unittest.mock import patch
+        argv = [self.python, 'agent_mail_router.py', '--state-dir', '/state/mail-routing', 'dispatch']
+        with patch.object(self.r.subprocess, 'run') as launch:
+            for timeout in (0, 1, 2):
+                with self.subTest(timeout=timeout):
+                    self.assertEqual(self.r.run(argv, timeout=timeout),
+                                     {'status': 'deferred', 'code': 'repair_budget_exhausted'})
+            launch.assert_not_called()
+
+    def test_dispatch_child_receives_budget_strictly_inside_parent_timeout(self):
+        from unittest.mock import patch
+        from types import SimpleNamespace
+        argv = [self.python, "agent_mail_router.py", "--state-dir", "/state/mail-routing", "dispatch"]
+        with patch.object(self.r.subprocess, "run", return_value=SimpleNamespace(returncode=0, stdout=b'{\"status\":\"deferred\"}')) as run:
+            self.r.run(argv, timeout=11)
+        child = run.call_args.args[0]
+        self.assertEqual(child[:len(argv)], argv)
+        self.assertEqual(child[-2], "--deadline-monotonic")
+        self.assertLessEqual(float(child[-1]) - self.r.time.monotonic(), 9)
+        self.assertEqual(run.call_args.kwargs["timeout"], 11)
 
     def test_shell_arbitrary_and_near_miss_argv_are_rejected(self):
         state = '/state/mail-routing'
@@ -234,7 +275,7 @@ class ExecutorBoundaryTests(unittest.TestCase):
         self.assertEqual(self.r.classify({'status': 'ok'}), ('ok', 'ok'))
         self.assertEqual(self.r.classify([{'status': 'confirmed'}, {'status': 'eligible'}]), ('ok', 'confirmed'))
         self.assertEqual(self.r.classify({'status': 'unknown'}), ('unknown', 'delegate_uncertain'))
-        self.assertEqual(self.r.classify({'status': 'deferred'}), ('unknown', 'delegate_uncertain'))
+        self.assertEqual(self.r.classify({'status': 'deferred'}), ('deferred', 'deferred'))
         self.assertEqual(self.r.classify({'status': 'held'}), ('unknown', 'delegate_uncertain'))
         self.assertEqual(self.r.classify({'status': 'error', 'error': 'x'}), ('failed', 'delegate_rejected'))
         self.assertEqual(self.r.classify({'status': 'not_ready'}), ('failed', 'delegate_rejected'))

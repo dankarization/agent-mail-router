@@ -45,7 +45,7 @@ notify, а tick не обслуживает worker-owned error/Seen/work. Worker
 Это не обещание шестиминутной доставки: занятый или медленный worker пропускает
 запуски, а его общий budget — 180 секунд. При всех трёх worker owners `tick`
 имеет внутренний 16-секундный runtime alarm с запасом до существующего 19-секундного
-exec; legacy tick сохраняет прежний budget. Это не гарантия внешнего cutoff при
+exec; legacy tick использует deadline/checkpoints из объединённого main (18-секундный alarm и внутренний deadline на 2 секунды раньше при defaults). Это не гарантия внешнего cutoff при
 неизмеренных import/startup, медленном storage или очистке после сигнала.
 Worker ждёт runtime lock до 35 секунд,
 чтобы одновременные минутные poll и worker не приводили к вечному `busy`. Один
@@ -89,7 +89,7 @@ hours остаются 10:00–23:59 Asia/Tbilisi. Неполная history ил
 ```sh
 MAIL_ROUTER_TEST_SCRATCH=/dev/shm PYTHONDONTWRITEBYTECODE=1 python3 scripts/check.py
 MAIL_ROUTER_TEST_SCRATCH=/dev/shm PYTHONDONTWRITEBYTECODE=1 python3 scripts/check_delivery_process.py
-MAIL_ROUTER_TEST_SCRATCH=/dev/shm PYTHONDONTWRITEBYTECODE=1 python3 scripts/check_migration_contract.py
+MAIL_ROUTER_TEST_SCRATCH=/dev/shm MAIL_ROUTER_MIGRATION_BASE=7d727f1 PYTHONDONTWRITEBYTECODE=1 python3 scripts/check_migration_contract.py
 node scripts/test-mail-trigger-result.mjs
 MAIL_ROUTER_TEST_SCRATCH=/dev/shm PYTHONDONTWRITEBYTECODE=1 python3 scripts/check_saved_completion_contract.py
 ```
@@ -103,8 +103,8 @@ synthetic `tick --effects` с fake snapshot и подтверждает soft tim
 пока fake Gateway заблокирован, и проверяет singleton/overlap. Virtual schedule
 дополнительно моделирует skip; ни один тест не запускает реальный scheduler.
 Контрактный тест проверяет synthetic `fire`/`batch`, JSON completion, повтор base64 completion и `NO_REPLY`; отдельный process тест запускает excerpt wrapper со stub router. Они не запускают реальный summarizer или production wrapper в его окружении. Миграционный тест использует реальные
-исходники локального baseline `12005c6262d431a4c9bfc1a7b980707457b03506` через
-`git show` и только synthetic SQLite backup-копии трёх баз. Для него этот commit
+исходники локального baseline `7d727f1710c53059700884a52bdccf09bc459316` через
+`git show` (зависимости загружаются из текущего дерева) и только synthetic SQLite backup-копии трёх баз. Для него этот commit
 должен присутствовать в локальной Git history. Оригиналы synthetic DB хешируются
 до и после. Тесты не проверяют реальный IMAP/Gateway, реальные данные, фактическую
 длительность минутного job или внешний trigger.
@@ -144,3 +144,7 @@ synthetic `tick --effects` с fake snapshot и подтверждает soft tim
    старого бинарника, пока его recovery/ownership семантика не проверена на копии.
    Ошибки/work, оставшиеся `inflight` после SIGKILL, требуют recovery новой версией
    под соответствующим lock и сверки состояния до возврата старого бинарника.
+
+## Сведение с main
+
+Кандидат включает semantic-routing и report-only ограничения из main; отдельный semantic worker сохраняет собственный протокол и не был проверен на реальном Gateway одновременно с delivery worker. Полные offline tests и отдельные процессные тесты используют mock transport. Настоящая интеграция consumer/scheduler и задержки live IMAP/Gateway не подтверждены. Не запускать старые бинарники вместе с worker-owner.

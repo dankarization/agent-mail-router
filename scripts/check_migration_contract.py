@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Synthetic SQLite backup/migration/rollback against locally available baseline.
+"""Synthetic SQLite backup/migration/rollback against a locally available baseline.
 
-Uses git show on a fixed local commit, mock transports and disposable files only.
+Uses git show on MAIL_ROUTER_MIGRATION_BASE (default 12005c6), current dependency modules, mock transports and disposable files only.
 No live state, mailbox, scheduler, network or credentials are read.
 """
 import hashlib
@@ -27,7 +27,7 @@ import agent_mail_delivery_worker as worker
 
 
 def baseline_module(filename):
-    source = subprocess.check_output(['git', 'show', '12005c6:tools/' + filename], cwd=ROOT, text=True)
+    source = subprocess.check_output(['git', 'show', os.environ.get('MAIL_ROUTER_MIGRATION_BASE', '12005c6') + ':tools/' + filename], cwd=ROOT, text=True)
     module = types.ModuleType('synthetic_legacy_' + filename.removesuffix('.py'))
     module.__file__ = str(ROOT / 'tools' / filename)
     exec(compile(source, module.__file__, 'exec'), module.__dict__)

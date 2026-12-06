@@ -113,4 +113,13 @@ never live success.
 Rollback restores only the exact router bytes and removes the new helper/policy
 only if its outbox is empty; otherwise disable admission first and let MAIN
 reconcile existing work. Keep work.sqlite3 and every mail/receipt/cursor intact.
-No broad replay, cursor reset, UID98 task duplication or Gateway restart.
+No broad replay, cursor reset, existing-task duplication or Gateway restart.
+
+## Resolving an unsent blocked route
+
+An operator may run `agent_mail_work.py resolve-route --task TASK_ID --target
+EXACT_TARGET` after selecting a current target from the local standing policy and
+route map. Only a `route_blocked` task with no owner handoff can be queued. The
+operation rechecks policy, source eligibility and paused/report-only exclusions,
+preserves the task ID, and does not itself send. It never resets an unknown
+handoff; that requires positive receipt or owner-claim reconciliation.

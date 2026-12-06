@@ -6,6 +6,12 @@ It never changes mail, cursor, summaries, receipts or scheduler definitions.
 A successful initial snapshot baselines historical error counters without replay.
 New candidates must persist 300 seconds; recurrence needs 900 seconds of observed
 health. Source uncertainty breaks recovery; poll success cannot heal content faults.
+A stored lifecycle error counter that advances for an occurrence whose own last
+occurrence is older than the 300-second stability window is treated as already
+covered (baseline, previous observation, or the observer's own blind gap across a
+restart) and does not open a `runtime_failure` incident; a genuinely recent
+occurrence still does. Missing freshness metadata fails closed. This prevents a
+stale alarm from being re-admitted as a new generation and re-delivered.
 Pending delivery is not itself a failed send. The observer durably tracks a
 bounded metadata-only clock per eligible pending effect in `wd_meta`. One full
 mail-service interval (900 seconds in the configured deployment) must be observed

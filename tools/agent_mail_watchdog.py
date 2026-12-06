@@ -238,7 +238,16 @@ class Watchdog:
                 changed = not old or error['occurrences'] > old[0]
                 # Our own notification rows must not recursively create incidents.
                 ours = self.db.execute('SELECT 1 FROM wd_incidents WHERE alert=?', (error['id'],)).fetchone()
-                if changed and not first and not ours and error['component'] in COMPONENTS:
+                # A stored counter may advance for an occurrence already covered
+                # by the initial baseline, a previous observation, or the
+                # observer's own blind gap (for example while the scheduler and
+                # this watcher were down across a Gateway restart). Only a
+                # genuinely recent occurrence may open a runtime_failure
+                # incident; otherwise an old alarm is re-admitted as a new
+                # generation and its stale text is re-delivered (#53971).
+                last = error.get('last')
+                recent = isinstance(last, (int, float)) and last >= now - STABLE_SECONDS
+                if changed and recent and not first and not ours and error['component'] in COMPONENTS:
                     previous = signals.get(error['component'], {})
                     signals[error['component']] = {'code': 'runtime_failure',
                                                    'event': digest([previous.get('event'), error['id'], error['occurrences']]),
