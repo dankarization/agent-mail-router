@@ -25,6 +25,8 @@ from agent_mail_content import SENDERS, html_text, request_for
 from agent_mail_settings import ACCOUNT, PROFILE_PATH
 ENV_PATH = PROFILE_PATH
 BODY_BYTES, BODY_CHARS, HEADER_BYTES, DEADLINE_SECONDS = 65536, 16000, 32768, 18
+# Bound the number of distinct UIDs a conforming server can return per SEARCH.
+SEARCH_UID_WINDOW = 4096
 
 
 class SnapshotError(Exception):
@@ -294,9 +296,10 @@ def snapshot(client, cursor=None, baseline=False, limit=10):
         result["next_cursor"] = {"uidvalidity": validity, "last_uid": high_water}
         return result, 0
     if last < high_water:
-        # Search all UIDs: unknown mail is retained as separate read-only triage.
+        # Search one bounded UID window, including unknown triage mail.
         # Exact From parsing, not substring IMAP FROM, selects known sources.
-        status, data = client.uid("SEARCH", None, "UID", f"{last + 1}:{high_water}")
+        window_end = min(high_water, last + SEARCH_UID_WINDOW)
+        status, data = client.uid("SEARCH", None, "UID", f"{last + 1}:{window_end}")
         check(status, "search_failed")
         if not data or len(data) != 1 or not isinstance(data[0], bytes):
             raise SnapshotError("search_invalid")
@@ -304,7 +307,7 @@ def snapshot(client, cursor=None, baseline=False, limit=10):
             uids = sorted(set(int(x) for x in data[0].split()))
         except ValueError:
             raise SnapshotError("search_invalid") from None
-        if any(uid <= last or uid > high_water for uid in uids):
+        if any(uid <= last or uid > window_end for uid in uids):
             raise SnapshotError("search_outside_snapshot")
         batch = uids[:limit]
         for uid in batch:
@@ -312,8 +315,10 @@ def snapshot(client, cursor=None, baseline=False, limit=10):
             if message is not None:
                 result["messages"].append(message)
         result["scanned"] = len(batch)
-        result["has_more"] = len(uids) > len(batch)
-        last = batch[-1] if batch else high_water
+        within_window_more = len(uids) > len(batch)
+        result["has_more"] = within_window_more or window_end < high_water
+        # Skip gaps only after every returned UID in the window was fetched.
+        last = batch[-1] if within_window_more else window_end
     result["next_cursor"] = {"uidvalidity": validity, "last_uid": last}
     return result, 0
 
