@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Offline source/test gate. No package installation or production access."""
+import argparse
 import ast
 import json
 import os
@@ -13,6 +14,10 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.dont_write_bytecode = True
 os.environ["MAIL_ROUTER_CONFIG"] = str(ROOT / "examples/settings.example.json")
 sys.path[:0] = [str(ROOT / "tools/tests"), str(ROOT / "tools")]
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("--pattern", nargs="+", default=["test_agent_mail_*.py"],
+                    help="Unittest filename patterns; default runs the entire offline suite")
+args = parser.parse_args()
 manifest = json.loads((ROOT / "SOURCE_MANIFEST.json").read_text(encoding="utf-8"))
 import hashlib
 for row in manifest["files"]:
@@ -61,8 +66,9 @@ with tempfile.TemporaryDirectory(prefix="mail-router-check-", dir=ROOT / ".local
         return original_open(path, flags, mode, dir_fd=dir_fd)
     os.open = absolute_open
     sys.addaudithook(guard)
-    suite = unittest.defaultTestLoader.discover(
-        str(ROOT / "tools/tests"), pattern="test_agent_mail_*.py")
+    suite = unittest.TestSuite(
+        unittest.defaultTestLoader.discover(str(ROOT / "tools/tests"), pattern=pattern)
+        for pattern in args.pattern)
     for name, module in list(sys.modules.items()):
         if name.startswith(("agent_mail_", "test_agent_mail_")):
             assert Path(module.__file__).resolve().is_relative_to(ROOT), name
@@ -70,7 +76,7 @@ with tempfile.TemporaryDirectory(prefix="mail-router-check-", dir=ROOT / ".local
             assert Path(module.m.__file__).resolve().is_relative_to(ROOT), name
     result = unittest.TextTestRunner(verbosity=2).run(suite)
     tempfile.tempdir = previous_temp
-print(json.dumps({"tests": result.testsRun, "successful": result.wasSuccessful(),
+print(json.dumps({"pattern": args.pattern, "tests": result.testsRun, "successful": result.wasSuccessful(),
                   "compile": "PASS", "dependencies": "stdlib and repository only",
                   "network_subprocess_external_files": "forbidden"}))
 raise SystemExit(0 if result.wasSuccessful() else 1)

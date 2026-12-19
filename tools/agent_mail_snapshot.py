@@ -22,7 +22,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from agent_mail_content import SENDERS, html_text, request_for
 
-from agent_mail_settings import ACCOUNT, PROFILE_PATH
+from agent_mail_settings import ACCOUNT, PROFILE_PATH, PROFILE_KEY_PREFIX
 ENV_PATH = PROFILE_PATH
 BODY_BYTES, BODY_CHARS, HEADER_BYTES, DEADLINE_SECONDS = 65536, 16000, 32768, 18
 
@@ -38,14 +38,20 @@ def check(status, code):
 
 def load_profile():
     values = {}
-    for raw in ENV_PATH.read_text(encoding="utf-8").splitlines():
-        line = raw.strip()
-        if line and not line.startswith("#"):
-            key, value = line.split("=", 1)
-            values[key] = value
-    if values.get("AGENT_MAIL_USER") != ACCOUNT:
+    try:
+        for raw in ENV_PATH.read_text(encoding="utf-8").splitlines():
+            line = raw.strip()
+            if line and not line.startswith("#"):
+                key, value = line.split("=", 1)
+                values[key] = value
+    except (OSError, ValueError):
+        raise SnapshotError("mail_profile_invalid") from None
+    if values.get(PROFILE_KEY_PREFIX + "USER") != ACCOUNT:
         raise SnapshotError("mailbox_identity_mismatch")
-    return values
+    if not all(values.get(PROFILE_KEY_PREFIX + key) for key in ("HOST", "PASS")):
+        raise SnapshotError("mail_profile_incomplete")
+    return {"AGENT_MAIL_" + key: values[PROFILE_KEY_PREFIX + key]
+            for key in ("USER", "HOST", "PASS")}
 
 
 def parse_cursor(value):

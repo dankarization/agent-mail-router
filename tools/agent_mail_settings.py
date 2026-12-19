@@ -54,3 +54,19 @@ if not isinstance(CLI, str) or not CLI or not UI_BASE.startswith("https://"):
 ERROR_PARENT = CONFIG["error_parent"]
 ERROR_CHAT, ERROR_THREAD = destination(ERROR_PARENT)
 MAIL_TOPIC = {"parent": ERROR_PARENT, "chat_id": ERROR_CHAT, "thread_id": ERROR_THREAD}
+
+# Disabled by default. Authorization to quote is separate from ordinary routing.
+ORIGINAL_QUOTE_DESTINATION = CONFIG.get("original_quote_destination")
+if ORIGINAL_QUOTE_DESTINATION is not None:
+    value = ORIGINAL_QUOTE_DESTINATION
+    if (not isinstance(value, dict) or set(value) != {"route_id", "parent", "chat_id", "thread_id"}
+            or not isinstance(value["route_id"], str) or not value["route_id"]
+            or not isinstance(value["parent"], str)
+            or not value["parent"].startswith("agent:main:telegram:direct:")
+            or destination(value["parent"]) != (value["chat_id"], value["thread_id"])):
+        raise ValueError("mail_original_destination_invalid")
+
+# Select one complete credential family; never combine keys across prefixes.
+PROFILE_KEY_PREFIX = CONFIG.get("profile_key_prefix", "AGENT_MAIL_")
+if not isinstance(PROFILE_KEY_PREFIX, str) or not re.fullmatch(r"[A-Z][A-Z0-9_]{0,62}_", PROFILE_KEY_PREFIX):
+    raise ValueError("mail_profile_prefix_invalid")

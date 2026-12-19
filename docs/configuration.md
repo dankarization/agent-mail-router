@@ -104,3 +104,37 @@ do not reset state to retry delivery. A UIDVALIDITY change stops admission.
 The stateless snapshot tool, if deliberately invoked without `--baseline` or
 `--cursor`, still scans from zero by its original API contract. Do not confuse
 that tool with the router's explicit fresh-install checkpoint requirement.
+
+## Optional verified original quotations
+
+Original quotations are **disabled by default**, independently of ordinary route
+and Telegram authorization. Set `original_quote_destination` in the ignored
+operator settings to one exact personal/direct fallback route, for example:
+
+```json
+{
+  "original_quote_destination": {
+    "route_id": "general",
+    "parent": "agent:main:telegram:direct:900000001:thread:900000001:9001",
+    "chat_id": "900000001",
+    "thread_id": "9001"
+  },
+  "profile_key_prefix": "AGENT_MAIL_"
+}
+```
+
+These are invented example identifiers, not verified destinations. The direct
+chat must already be authorized. Groups are rejected; ordinary destination
+authorization alone never opts in. The selected route must be fallback/general
+with no children. Both the accepted route snapshot and the effect target are
+checked at dispatch, including actual chat/thread send coordinates. Removing the
+setting revokes pending original delivery without replaying summaries.
+
+`profile_key_prefix` selects ONE complete credential family (default
+`AGENT_MAIL_`). To reuse an existing profile naming convention, explicitly select
+its uppercase prefix, e.g. `LOCAL_MAIL_`; supply matching `USER`, `HOST`, `PASS`
+keys in that family. The account must still exactly match configured `account`.
+Missing credentials fail as `mail_profile_incomplete`; a different/missing user
+fails as `mailbox_identity_mismatch`. Families are never combined or implicitly
+selected by mailbox contents. Malformed/unreadable profiles report a fixed error,
+not their contents. Keep these credentials outside source control.

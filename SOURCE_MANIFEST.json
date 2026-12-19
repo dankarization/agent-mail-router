@@ -10,8 +10,8 @@
     },
     {
       "path": "README.md",
-      "bytes": 6802,
-      "sha256": "575c5bc1384c6739be88a19beab28ef7d58c504029820dce05f34d3dbe887ec0"
+      "bytes": 7534,
+      "sha256": "81e6be7b7bbedcaa83b5b6d8fbdecd441f9a1e8b21feaaa1924ae83526cf6f99"
     },
     {
       "path": "adapters/gateway-private-stdio.mjs",
@@ -65,8 +65,8 @@
     },
     {
       "path": "docs/configuration.md",
-      "bytes": 5398,
-      "sha256": "fea9b44cec816288b96cda0210781786bdd26d3f48c1ad50461261236e894270"
+      "bytes": 7007,
+      "sha256": "bbbab2f0575c1a918ffe0207308cb48e57c10faf5835f8080914e42d5d6b99f5"
     },
     {
       "path": "docs/external-intake.md",
@@ -80,8 +80,8 @@
     },
     {
       "path": "docs/operations.md",
-      "bytes": 16790,
-      "sha256": "95b6bf6561cfd55f377d4147e9ee256193bacc64705fee07b42d5dbbd120db3d"
+      "bytes": 20692,
+      "sha256": "dea8acb7265e5840c88fc671069b264f173567501eee372f8cde6fc0d2cccec9"
     },
     {
       "path": "docs/readonly-checks.md",
@@ -125,8 +125,8 @@
     },
     {
       "path": "examples/settings.example.json",
-      "bytes": 653,
-      "sha256": "7aa1c1a5dd190493aa62f9e376e135fa35ef6db11331015139579a0452a83080"
+      "bytes": 730,
+      "sha256": "555bec2630d2afe26ed3043b67e6a212fdda73254f761cda8f4b5e0d66891754"
     },
     {
       "path": "examples/work.example.json",
@@ -135,8 +135,8 @@
     },
     {
       "path": "scripts/check.py",
-      "bytes": 4126,
-      "sha256": "5ee51b0d961e6b68f39885ecfde217b620c0f9c3df5b1703a29820a660a1be60"
+      "bytes": 4461,
+      "sha256": "4f5a718bf6a1e46c6332efced34b678f79f985877c5f69d5d8e97e6ba95fdacf"
     },
     {
       "path": "scripts/mail-trigger-result.js",
@@ -189,6 +189,11 @@
       "sha256": "7d044991a4d36c0e9d48f556c85737bf10a2db9d52759560d4d804118e8195be"
     },
     {
+      "path": "tools/agent_mail_original.py",
+      "bytes": 4027,
+      "sha256": "45ce63fbe8b5a0fd79008cb623ceb1158b816a533bedd2a32d12d54a15042b6c"
+    },
+    {
       "path": "tools/agent_mail_readonly.py",
       "bytes": 13661,
       "sha256": "3daa90a64a3a622920b78f7fdcdbdadd742bab4247e8046e388883d963ac04ca"
@@ -200,8 +205,8 @@
     },
     {
       "path": "tools/agent_mail_router.py",
-      "bytes": 71175,
-      "sha256": "d2cdb4db6dde3d509bfd6e25faf5539159e620903ec9674d3a1e151ab8d24dfa"
+      "bytes": 75016,
+      "sha256": "23988dcb1ecd6f357f51a8238795d4f05af7116c95e9ff2cdb97b2875055d838"
     },
     {
       "path": "tools/agent_mail_routing.py",
@@ -240,13 +245,13 @@
     },
     {
       "path": "tools/agent_mail_settings.py",
-      "bytes": 2820,
-      "sha256": "0782aa98a364353e03e4a49ea5105b9161a8344a5160e32487c7ff6d153c44f3"
+      "bytes": 3821,
+      "sha256": "718d12f0ebfa8e0e9d2ab6baf26836602acd677c4978223d0aaf809bf0f41d46"
     },
     {
       "path": "tools/agent_mail_snapshot.py",
-      "bytes": 15731,
-      "sha256": "4c11d59f608ea093a9749108546e471b62b23c7c07a2ba7a883acca0eff6397c"
+      "bytes": 16120,
+      "sha256": "fe17087a38644afe29b0ec5bcca1b104403470e0370cf747245a80f14b106dfe"
     },
     {
       "path": "tools/agent_mail_watchdog.py",
@@ -312,6 +317,11 @@
       "path": "tools/tests/test_agent_mail_lifecycle.py",
       "bytes": 17416,
       "sha256": "2fc64ec12df2f3632924fba1a8e45c36f6170a7b835cbe2eec2950decba56500"
+    },
+    {
+      "path": "tools/tests/test_agent_mail_original.py",
+      "bytes": 14860,
+      "sha256": "28d5e8f1b95d52c3ae1031018da22fae9a8872389327eeb5df74cd2098f1d8c0"
     },
     {
       "path": "tools/tests/test_agent_mail_portability.py",

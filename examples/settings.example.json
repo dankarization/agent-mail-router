@@ -19,5 +19,7 @@
   "profile_path": "state/secrets/agent-mail.env",
   "openclaw_config": "state/secrets/openclaw.json",
   "openclaw_cli": "openclaw",
-  "control_ui_base": "https://control.example.invalid"
+  "control_ui_base": "https://control.example.invalid",
+  "original_quote_destination": null,
+  "profile_key_prefix": "AGENT_MAIL_"
 }

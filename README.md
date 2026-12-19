@@ -121,3 +121,14 @@ Optional, review-gated semantic routing can copy new fallback mail context into
 an eligible existing session without granting work authority. See
 [semantic routing](docs/semantic-routing.md) for the queue, scope, runtime,
 delivery fence and operational limitations. It is disabled by default.
+
+## Optional verified originals
+
+An explicitly authorized personal fallback destination can receive separate
+expandable original-text quotes alongside the unchanged summary/analysis. This
+is disabled by default, verifies local MIME artifacts at dispatch, caps automatic
+output at five parts with explicit partial-text disclosure, and never delays the
+next primary notification. See [configuration](docs/configuration.md#optional-verified-original-quotations)
+and [delivery semantics / rollback](docs/operations.md#verified-original-quote-outbox-opt-in).
+Run a focused offline gate with `python3 scripts/check.py --pattern test_agent_mail_original.py`;
+omit `--pattern` for the full suite with the same external-access restrictions.

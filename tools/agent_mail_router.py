@@ -492,6 +492,10 @@ class Store:
         if (nxt.get("uidvalidity") != cursor["uidvalidity"] or type(nxt.get("last_uid")) is not int
                 or nxt["last_uid"] < cursor["last_uid"]):
             raise MailError("snapshot_cursor_invalid")
+        if (snap.get("messages") == [] and nxt == cursor and not semantic_enqueue
+                and bool(snap.get("has_more")) == self.get("has_more", False)):
+            # No ingress, pagination or cursor change: avoid a redundant WAL write.
+            return None
         with self.db:
             if semantic_enqueue:
                 self.db.execute("BEGIN IMMEDIATE")
@@ -652,6 +656,14 @@ class Store:
                 visible = html.unescape(re.sub(r"<[^>]*>", "", rendered))
                 if len(visible.encode("utf-16-le")) // 2 > 4000:
                     raise MailError("summary_too_long")
+                from agent_mail_original import personal_route
+                if item['kind'] != 'ack' and personal_route(self.routes[rid]):
+                    # Reserve one local-only job per mail, not thousands of effects.
+                    # Resolve once at dispatch: content may arrive after complete.
+                    obj['original_jobs'] = {
+                        str(i): {'message': {k: m.get(k) for k in
+                                   ('key', 'uid', 'sender', 'message_id')}, 'quotes': None}
+                        for i, m in enumerate(expected[rid]['messages'])}
                 prepared.append(obj)
             for item in prepared:
                 rid = item["route_id"]
@@ -665,6 +677,10 @@ class Store:
                 if item["kind"] != "ack":
                     self.db.execute("INSERT INTO effects VALUES (?,?,?,?,?,NULL,NULL)",
                                     (digest([sid, "notify"]), sid, "notify", route["parent"], "pending"))
+                for index in item.get('original_jobs', {}):
+                    kind = 'original:' + str(index)
+                    self.db.execute("INSERT INTO effects VALUES (?,?,?,?,?,NULL,NULL)",
+                                    (digest([sid, kind]), sid, kind, route['parent'], 'pending'))
             self.db.execute("UPDATE batches SET result=? WHERE id=?", (canonical(result), bid))
         return {"status": "stored", "batch_id": bid, "terminal": True,
                 "next_action": "NO_REPLY", "accepted_result_digest": digest(result)}
@@ -786,7 +802,7 @@ class Store:
     def dispatch_one(self, gateway, telegram, clock=utcnow, deadline=None):
         # FIFO summaries, contexts first WITHIN each summary. New contexts cannot
         # starve an older ready notification. Held effects are never retried.
-        row = self.db.execute("SELECT e.* FROM effects e JOIN summaries s ON s.id=e.summary_id WHERE e.status='pending' AND (e.kind='context' OR ?=1) ORDER BY s.rowid,CASE e.kind WHEN 'context' THEN 0 ELSE 1 END,e.rowid LIMIT 1",
+        row = self.db.execute("SELECT e.* FROM effects e JOIN summaries s ON s.id=e.summary_id WHERE e.status='pending' AND (e.kind='context' OR ?=1) ORDER BY CASE WHEN e.kind LIKE 'original:%' THEN 1 ELSE 0 END,s.rowid,CASE e.kind WHEN 'context' THEN 0 ELSE 1 END,e.rowid LIMIT 1",
                               (int(day(clock())),)).fetchone()
         if not row:
             uncertain = self.db.execute("SELECT * FROM effects WHERE status='unknown' AND kind='context' ORDER BY rowid LIMIT 1").fetchone()
@@ -801,8 +817,23 @@ class Store:
         if deadline is not None and deadline - time.monotonic() < 2:
             return {"status": "deferred", "kind": row["kind"]}
         summary = json.loads(self.db.execute("SELECT payload FROM summaries WHERE id=?", (row["summary_id"],)).fetchone()[0])
+        is_quote = row['kind'].startswith('original:')
         route = summary["route_snapshot"]
         fallback = self.db.execute("SELECT * FROM delivery_fallbacks WHERE summary_id=?", (row["summary_id"],)).fetchone()
+        if is_quote:
+            from agent_mail_original import personal_route
+            # Check actual send coordinates AND the durable effect target.
+            # Refusal is terminal for this effect, so it cannot pin FIFO forever.
+            if not personal_route(route) or row['target'] != route.get('parent') or fallback:
+                with self.db:
+                    self.db.execute("UPDATE effects SET status='rejected',error='original_destination_invalid' WHERE id=? AND status='pending'", (row['id'],))
+                return {'status': 'rejected', 'kind': row['kind']}
+            notify = self.db.execute("SELECT status FROM effects WHERE summary_id=? AND kind='notify'",
+                                     (row['summary_id'],)).fetchone()
+            if not notify or notify['status'] != 'sent':
+                with self.db:
+                    self.db.execute("UPDATE effects SET status='unavailable',error='original_notify_unconfirmed' WHERE id=? AND status='pending'", (row['id'],))
+                return {'status': 'unavailable', 'kind': row['kind']}
         if row["kind"] == "context" or not (fallback or route.get("fallback")):
             try:
                 gateway.validate(route, row["target"])
@@ -817,12 +848,34 @@ class Store:
                            fallback=fallback if row["kind"] == "notify" else None)
         if fallback and row["kind"] == "notify":
             route = json.loads(fallback["route_json"])
-        if row["kind"] == "notify" and not day(clock()):
+        if is_quote:
+            pieces = row['kind'].split(':')
+            jobs = summary.get('original_jobs')
+            if jobs is not None:
+                job = jobs[pieces[1]]
+                if job['quotes'] is None:
+                    from agent_mail_original import original_quotes, MAX_AUTO_PARTS
+                    # One bounded local read; no IMAP, model or content acquisition.
+                    # Persist even an unavailable result: no retry loop or FIFO wait.
+                    job['quotes'] = original_quotes(CONTENT_ROOT, job['message'])[:MAX_AUTO_PARTS]
+                    with self.db:
+                        self.db.execute("UPDATE summaries SET payload=? WHERE id=?",
+                                        (canonical(summary), row['summary_id']))
+                        for part in range(1, len(job['quotes'])):
+                            kind = 'original:' + pieces[1] + ':' + str(part)
+                            self.db.execute("INSERT OR IGNORE INTO effects VALUES (?,?,?,?,?,NULL,NULL)",
+                                            (digest([row['summary_id'], kind]), row['summary_id'], kind,
+                                             route['parent'], 'pending'))
+                text = job['quotes'][int(pieces[2]) if len(pieces) > 2 else 0]
+            else:
+                # Compatibility with earlier candidate-only effects; never replay sent parts.
+                text = summary['original_quotes'][int(pieces[1])]
+        if row["kind"] != "context" and not day(clock()):
             return {"status": "deferred"}
         # Pre-intent budget exhaustion is proven no-send, not an unknown ACK.
         # Telegram's existing 3s transport bound must fit; contexts use Gateway's
         # remaining deadline. The default 18s tick alarm is an additional backstop.
-        if deadline is not None and deadline - time.monotonic() < (3 if row["kind"] == "notify" else 1):
+        if deadline is not None and deadline - time.monotonic() < (1 if row["kind"] == "context" else 3):
             return {"status": "deferred", "kind": row["kind"]}
         tick_checkpoint("delivery_intent")
         with self.db:
@@ -1005,7 +1058,7 @@ def main(argv=None):
                 tick_checkpoint("routing")
                 store.reroute()
                 semantic_preflight = None
-                if args.semantic_preflight:
+                if args.semantic_preflight and snapshot_result["messages"]:
                     from agent_mail_routing_integration import observe_new_ingest
                     semantic_preflight = observe_new_ingest(store, snapshot_result['messages'])
                 tick_checkpoint("batch")

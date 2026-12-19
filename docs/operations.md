@@ -259,3 +259,63 @@ complete and batch-status operations. After an uncertain completion it queries
 the same batch ID and stops on a committed result; it does not launch free-form
 workspace diagnostics or infer delivery. This repository supplies the status
 operation but does not change or enforce an existing scheduler's instructions.
+
+## Verified original quote outbox (opt-in)
+
+The existing summary and expandable analysis remain unchanged. With explicit
+[personal destination opt-in](configuration.md#optional-verified-original-quotations),
+non-ACK completions reserve one durable `original:<mail-index>` job per mail in
+the same transaction as the summary/context/notify. Complete does not read body
+files or freeze a missing-content verdict. The first original dispatch makes one
+bounded **local-only** verification: manifest identity, original EML hash/path,
+selected MIME body text hashes/paths/charset warnings and size limits. Plain MIME
+body wins over HTML-visible text; attachments are not quoted. This is storage
+integrity and identity verification, **not sender authentication**. Mail remains
+untrusted literal data; no command/model/network/content-acquisition path is added.
+
+A manifest arriving after complete but before dispatch is therefore usable.
+Still-missing/unsafe content becomes an explicit unavailable message, never a
+preview or paraphrase. That result is persisted, not polled indefinitely. Later
+content availability requires separately reviewed recovery; no archive replay,
+context replay, Seen/cursor resets or automatic backfill is introduced.
+
+Each original is a separate expandable Telegram quotation, not appended to the
+size-bounded summary. Maximum **five** automatic parts per mail, each with at
+most 3,000 UTF-16 body units and HTML escaping. Larger bodies explicitly say the
+text is **incomplete**, the remainder was not sent and the complete checked EML
+and decoded text remain stored locally. This is not a full-delivery claim. Only
+six chunks are inspected to detect overflow; no thousands of quote effects are
+built. Existing raw/text/MIME-part bounds remain in force. Short multipart text
+is lossless within those verified extraction bounds; HTML is visible text, not
+raw HTML source or attachment content.
+
+Ordinary context/notify retain their FIFO order and precede all original effects;
+a next primary notification never waits for an older original. Sustained primary
+traffic may delay quotes. This outbox ordering does not alter inference scheduling.
+Originals require a receipt-confirmed primary notify, normal daylight rules and
+the same exact personal target at dispatch. Unknown/rejected notify suppresses
+its quotes; fallback/target tampering rejects quotes rather than forwarding them.
+Persisted part receipts and unknown/inflight handling prevent blind retries.
+Successful local verification plus extra part admission is atomic before send
+intent; an unavailable result cannot pin the normal notification queue.
+
+No schema migration is needed. Before rolling back to a router without
+`original:*` support, ensure no pending quote effects remain, or hold them under
+explicit operator approval. Never reset sent/unknown/inflight effects, mail,
+context, Seen or cursors. Changing source is not permission for state recovery.
+
+### Empty polls and trigger budget portability
+
+An empty snapshot with unchanged cursor/pagination skips redundant ingress meta
+writes; an empty semantic preflight skips its import/work. Existing pending
+batches, effects and authorized services still run normally: empty polling is not
+permission to skip queued work. Explicit semantic enqueue semantics are retained.
+
+The shortened tick budgets and their `TriggerBudgetInvariantTests` already exist
+in this source revision. This repository contains a result-adapter fragment, not
+the operator's installed trigger. Do not infer a deployed exec budget from source
+examples, nor mechanically increase every exec timeout. Verify actual scheduler
+wall clock, alarm, exec backstop and bridge/teardown overhead together. A longer
+exec timeout alone cannot extend the trigger wall clock or repair an inconsistent
+worker release/profile selection. No scheduler/service/config mutation is made
+by this source update.
