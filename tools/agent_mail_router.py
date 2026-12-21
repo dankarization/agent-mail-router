@@ -209,7 +209,7 @@ class Gateway:
 
     def call(self, method, params):
         tick_checkpoint("gateway_rpc")
-        timeout = 2 if method == "chat.history" else 10
+        timeout = 8 if method == "chat.history" else 10
         if self.deadline is not None:
             remaining = self.deadline - time.monotonic()
             # Validation must leave time for delivery; history is read-only.
@@ -388,6 +388,8 @@ class Store:
             CREATE TABLE IF NOT EXISTS effects (
                 id TEXT PRIMARY KEY, summary_id TEXT NOT NULL, kind TEXT NOT NULL,
                 target TEXT NOT NULL, status TEXT NOT NULL, receipt TEXT, error TEXT);
+            CREATE TABLE IF NOT EXISTS context_reconcile_budget (
+                effect_id TEXT PRIMARY KEY, attempts INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS context_reconciliation (
                 effect_id TEXT PRIMARY KEY, attempted_at REAL NOT NULL,
                 next_attempt REAL NOT NULL, outcome TEXT NOT NULL, error TEXT);
@@ -397,6 +399,12 @@ class Store:
         """)
         self.routes = routes
         with self.db:
+            # Upgrade v1 maintenance rows once, without changing the five-column
+            # legacy table (older source remains able to read/write that table).
+            self.db.execute("UPDATE context_reconciliation SET next_attempt=MAX(next_attempt,attempted_at+3600) "
+                            "WHERE effect_id NOT IN (SELECT effect_id FROM context_reconcile_budget)")
+            self.db.execute("INSERT OR IGNORE INTO context_reconcile_budget "
+                            "SELECT effect_id,1 FROM context_reconciliation")
             for r in routes.values():
                 for mid in r.get("message_ids", []) + [t["message_id"] for t in r.get("outbound_threads", [])]:
                     if ids(mid) != [mid]:
@@ -803,45 +811,51 @@ class Store:
         return {"status": "rerouted" if redirect else "unavailable", "kind": row["kind"]}
 
     def reconcile_context(self, gateway, clock, deadline):
-        # Maintenance only: pending delivery always wins. Persist reservations
-        # before IO so failures/restarts cannot hammer history or pin oldest.
+        # Maintenance is never allowed to delay pending/new summary work, even
+        # through the dispatch-only CLI. Queries do not create/render a batch.
+        if (self.db.execute("SELECT 1 FROM effects WHERE status='pending' LIMIT 1").fetchone()
+                or self.db.execute("SELECT 1 FROM batches WHERE result IS NULL LIMIT 1").fetchone()
+                or self.db.execute("SELECT 1 FROM mail WHERE route IS NOT NULL AND summary_id IS NULL LIMIT 1").fetchone()):
+            return {"status": "quiet"}
         now = clock().timestamp()
         if now < self.get("context_reconcile_after", 0):
             return {"status": "quiet"}
-        uncertain = self.db.execute("""SELECT e.* FROM effects e
+        uncertain = self.db.execute("""SELECT e.*,COALESCE(b.attempts,0) AS attempts FROM effects e
             LEFT JOIN context_reconciliation r ON r.effect_id=e.id
+            LEFT JOIN context_reconcile_budget b ON b.effect_id=e.id
             WHERE e.status='unknown' AND e.kind='context'
-              AND COALESCE(r.next_attempt,0)<=?
+              AND COALESCE(b.attempts,0)<3 AND COALESCE(r.next_attempt,0)<=?
             ORDER BY COALESCE(r.attempted_at,0),e.rowid LIMIT 1""", (now,)).fetchone()
         if not uncertain:
             return {"status": "quiet"}
-        if deadline is not None and deadline - time.monotonic() < 3:
+        # CLI startup is material. Admit only a complete 8s history budget plus
+        # publication margin; never increase the overall tick/trigger deadline.
+        if deadline is not None and deadline - time.monotonic() < 9:
             return {"status": "deferred", "kind": "context"}
+        attempt = uncertain["attempts"] + 1
+        wait = 3600 if attempt == 1 else 86400 if attempt == 2 else 0
         with self.db:
             self.put("context_reconcile_after", now + 60)
+            self.db.execute("INSERT OR REPLACE INTO context_reconcile_budget VALUES (?,?)",
+                            (uncertain["id"], attempt))
             self.db.execute("INSERT OR REPLACE INTO context_reconciliation VALUES (?,?,?,?,?)",
-                            (uncertain["id"], now, now + 300, "attempting", None))
+                            (uncertain["id"], now, now + wait, "attempting", None))
         tick_checkpoint("context_reconcile")
         try:
             receipt = gateway.find(uncertain["target"], "MAIL-" + uncertain["id"])
             tick_checkpoint("reconcile_result")
         except Exception as exc:
-            # No exception text, subprocess output or message content escapes.
             cause = str(exc) if isinstance(exc, MailError) and str(exc) in (
                 "command_failed", "command_failed_or_timeout", "delivery_budget_exhausted",
                 "context_history_invalid") else "context_reconcile_exception"
             with self.db:
                 self.db.execute("UPDATE context_reconciliation SET outcome='error',error=? WHERE effect_id=?",
                                 (cause, uncertain["id"]))
-            try:
-                alert = record_error(self.state_dir, "mail-delivery", "context_reconcile_failed", uncertain["id"])
-            except Exception:
-                # The maintenance outcome is already durable. Error reporting
-                # failure must not discard independently ingested mail either.
-                alert = {"status": "unavailable", "error": "reconcile_alert_record_failed"}
-            return {"status": "quiet", "error": "context_reconcile_failed",
-                    "phase": "context_reconcile", "cause": cause, "retained": True,
-                    "error_outbox": alert}
+            # Read-only maintenance failure is NOT another primary-send failure.
+            # Visible durable metadata, not recurring user error notifications.
+            return {"status": "quiet", "maintenance": {
+                "status": "error", "code": "context_reconcile_failed", "cause": cause,
+                "attempts": attempt, "state": "manual_required" if attempt == 3 else "scheduled"}}
         with self.db:
             self.db.execute("UPDATE context_reconciliation SET outcome=?,error=NULL WHERE effect_id=?",
                             ("found" if receipt else "absent", uncertain["id"]))
@@ -856,7 +870,13 @@ class Store:
         row = self.db.execute("SELECT e.* FROM effects e JOIN summaries s ON s.id=e.summary_id WHERE e.status='pending' AND (e.kind='context' OR ?=1) ORDER BY CASE WHEN e.kind LIKE 'original:%' THEN 1 ELSE 0 END,s.rowid,CASE e.kind WHEN 'context' THEN 0 ELSE 1 END,e.rowid LIMIT 1",
                               (int(day(clock())),)).fetchone()
         if not row:
-            return self.reconcile_context(gateway, clock, deadline)
+            try:
+                return self.reconcile_context(gateway, clock, deadline)
+            except Exception:
+                # Maintenance storage/reporting is isolated from poll results.
+                # Deadline cancellation (BaseException) still propagates.
+                return {"status": "quiet", "maintenance": {
+                    "status": "error", "code": "context_reconcile_unavailable"}}
         if deadline is not None and deadline - time.monotonic() < 2:
             return {"status": "deferred", "kind": row["kind"]}
         summary = json.loads(self.db.execute("SELECT payload FROM summaries WHERE id=?", (row["summary_id"],)).fetchone()[0])
@@ -954,7 +974,10 @@ class Store:
                 "held": [dict(r) for r in self.db.execute("SELECT id,kind,target,status,error FROM effects WHERE status IN ('unknown','rejected') ORDER BY rowid LIMIT 30")],
                 "delivery_fallbacks": [dict(r) for r in self.db.execute("SELECT * FROM delivery_fallbacks ORDER BY rowid LIMIT 30")],
                 "context_reconciliation": [dict(r) for r in self.db.execute(
-                    "SELECT r.* FROM context_reconciliation r JOIN effects e ON e.id=r.effect_id "
+                    "SELECT r.*,COALESCE(b.attempts,0) AS attempts,"
+                    "CASE WHEN b.attempts>=3 THEN 'manual_required' ELSE 'scheduled' END AS maintenance_state "
+                    "FROM context_reconciliation r JOIN effects e ON e.id=r.effect_id "
+                    "LEFT JOIN context_reconcile_budget b ON b.effect_id=r.effect_id "
                     "WHERE e.status='unknown' ORDER BY r.attempted_at DESC LIMIT 30")],
                 "legacy_pending": self.get("legacy_pending")}
 

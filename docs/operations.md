@@ -320,26 +320,46 @@ exec timeout alone cannot extend the trigger wall clock or repair an inconsisten
 worker release/profile selection. No scheduler/service/config mutation is made
 by this source update.
 
-### Bounded unknown-context maintenance
+### Finite unknown-context maintenance
 
-Pending delivery remains ahead of history reconciliation. Unknown context effects
-are never replayed: only a positive injected-message receipt can mark them sent.
-On idle dispatch, at most one history read is reserved per 60 seconds globally,
-and the same effect waits at least 300 seconds between attempts. Reservations
-are durable before IO; least-recently-attempted eligible effects go first.
-Absence, transport errors and restarts retain unknown state. The history subprocess
-has a 2-second cap within the existing command deadline; there is no timeout
-increase or signal suppression. Fewer than 3 seconds remaining defers maintenance.
+Unknown contexts are never replayed. Only a positive injected-message receipt
+can mark one sent. Automatic reconciliation has a durable **three-attempt lifetime
+budget per effect**: first when idle, second at least one hour later, third at
+least 24 hours after the second. Absence, transport failure and interruption all
+consume an attempt, reserved before IO. After three attempts the effect remains
+unknown; status shows `maintenance_state: manual_required`. There is no automatic
+reset or automatic retry after exhaustion, including through `dispatch` or a
+process restart. Operator-reviewed history/receipts and the existing explicit
+`resolve` workflow remain available; do not mark sent from bounded absence.
 
-The additive `context_reconciliation` table stores attempt time, next eligible
-attempt, outcome and a fixed error category, never mail content. A failed history
-read returns `context_reconcile_failed` with a fixed cause and marks a tick
-`degraded`, while retaining its batch and cursor response. It does not create a
-new send or repeatedly raise an error-outbox occurrence on each idle poll. Actual
-failed attempts still record a mail-delivery error; a failure of that recording
-is explicit in the response and cannot erase the retained maintenance outcome. Check
-the returned dispatch diagnostics and durable maintenance outcomes. Hard deadline
-cancellation still propagates. Storage failures remain real runtime failures.
+At most one lookup is admitted per 60 seconds globally, with least-recently
+attempted eligible effects first. Unlike this global spacing, the lifetime budget
+and hour/day backoff materially reduce work for a quarter-hour schedule. Three
+initial unknowns receive only six lookups over the first 96 quarter-hour ticks,
+and at most nine total, assuming the required idle budget is available.
+
+Maintenance never runs while any pending effect, uncompleted batch, or routed
+unbatched mail exists. Pending primary delivery keeps its existing behavior.
+History CLI startup is material: its subprocess cap is 8 seconds, and maintenance
+requires at least 9 seconds left (8 plus publication margin). Otherwise it defers
+without consuming an attempt. Overall tick/trigger budgets and signals are not
+changed; this is a maximum, not a promise to admit work on every tick.
+
+A maintenance lookup failure returns nested `maintenance` diagnostics and durable
+fixed-code outcome metadata. It does not raise a primary-delivery error or create
+recurring user error-outbox notifications for old unknowns; the tick can still
+finish normally. Its status, attempt count, next eligibility, last outcome/error
+and eventual manual-required state remain visible. Maintenance state/storage
+failure returns a fixed `context_reconcile_unavailable` diagnostic; deadline
+cancellation remains terminal. Actual primary delivery errors still retain unknown
+state, record the existing mail-delivery error outbox, and follow its alert policy.
+
+The additive `context_reconcile_budget` table leaves the five-column v1 maintenance
+table compatible with older source. On upgrade an existing v1 maintenance row
+without a budget is conservatively counted as one spent attempt (its historical
+count cannot be reconstructed); next eligibility is floored at one hour after its
+recorded attempt. Budgeted rows are not reset on restart. No cursor, primary
+receipt or effect status changes during this migration.
 
 CLI runtime-error JSON includes phase; failed subprocesses expose only the numeric
 exit code in structured diagnostics, not stdout/stderr. The optional trigger
@@ -347,7 +367,7 @@ result fragment projects only allowlisted phase/code from bounded JSON on a
 nonzero exit. Deploy that fragment separately through the operator's normal
 configuration process; updating this repository does not change any schedule.
 
-Rollback: restore the prior router/adapter source. The extra table and meta
-reservation are backward-compatible and may remain; do not reset unknown effects,
-receipts or the mailbox cursor. Older code will resume its unbounded idle history
-lookups, so rollback loses this latency protection.
+Rollback: restore the prior router source. Additive maintenance tables/meta may
+remain; never reset unknown effects, receipts or mailbox cursor. Older code ignores
+the finite budget and resumes its periodic lookups/alerts, so rollback loses this
+protection. Updating source does not mutate existing error-outbox records.
