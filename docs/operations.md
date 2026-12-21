@@ -319,3 +319,35 @@ wall clock, alarm, exec backstop and bridge/teardown overhead together. A longer
 exec timeout alone cannot extend the trigger wall clock or repair an inconsistent
 worker release/profile selection. No scheduler/service/config mutation is made
 by this source update.
+
+### Bounded unknown-context maintenance
+
+Pending delivery remains ahead of history reconciliation. Unknown context effects
+are never replayed: only a positive injected-message receipt can mark them sent.
+On idle dispatch, at most one history read is reserved per 60 seconds globally,
+and the same effect waits at least 300 seconds between attempts. Reservations
+are durable before IO; least-recently-attempted eligible effects go first.
+Absence, transport errors and restarts retain unknown state. The history subprocess
+has a 2-second cap within the existing command deadline; there is no timeout
+increase or signal suppression. Fewer than 3 seconds remaining defers maintenance.
+
+The additive `context_reconciliation` table stores attempt time, next eligible
+attempt, outcome and a fixed error category, never mail content. A failed history
+read returns `context_reconcile_failed` with a fixed cause and marks a tick
+`degraded`, while retaining its batch and cursor response. It does not create a
+new send or repeatedly raise an error-outbox occurrence on each idle poll. Actual
+failed attempts still record a mail-delivery error; a failure of that recording
+is explicit in the response and cannot erase the retained maintenance outcome. Check
+the returned dispatch diagnostics and durable maintenance outcomes. Hard deadline
+cancellation still propagates. Storage failures remain real runtime failures.
+
+CLI runtime-error JSON includes phase; failed subprocesses expose only the numeric
+exit code in structured diagnostics, not stdout/stderr. The optional trigger
+result fragment projects only allowlisted phase/code from bounded JSON on a
+nonzero exit. Deploy that fragment separately through the operator's normal
+configuration process; updating this repository does not change any schedule.
+
+Rollback: restore the prior router/adapter source. The extra table and meta
+reservation are backward-compatible and may remain; do not reset unknown effects,
+receipts or the mailbox cursor. Older code will resume its unbounded idle history
+lookups, so rollback loses this latency protection.

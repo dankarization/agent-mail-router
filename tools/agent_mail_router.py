@@ -192,7 +192,7 @@ def run_json(argv, timeout=6):
         p = subprocess.run(argv, capture_output=True, timeout=tick_timeout(timeout), check=False)
         tick_checkpoint("command_result")
         if p.returncode:
-            raise MailError("command_failed")
+            raise MailError("command_failed", diagnostic={"exit_code": p.returncode})
         return json.loads(p.stdout)
     except (subprocess.TimeoutExpired, ValueError, OSError):
         if _tick_deadline is not None and time.monotonic() >= _tick_deadline:
@@ -209,7 +209,7 @@ class Gateway:
 
     def call(self, method, params):
         tick_checkpoint("gateway_rpc")
-        timeout = 10
+        timeout = 2 if method == "chat.history" else 10
         if self.deadline is not None:
             remaining = self.deadline - time.monotonic()
             # Validation must leave time for delivery; history is read-only.
@@ -388,6 +388,9 @@ class Store:
             CREATE TABLE IF NOT EXISTS effects (
                 id TEXT PRIMARY KEY, summary_id TEXT NOT NULL, kind TEXT NOT NULL,
                 target TEXT NOT NULL, status TEXT NOT NULL, receipt TEXT, error TEXT);
+            CREATE TABLE IF NOT EXISTS context_reconciliation (
+                effect_id TEXT PRIMARY KEY, attempted_at REAL NOT NULL,
+                next_attempt REAL NOT NULL, outcome TEXT NOT NULL, error TEXT);
             CREATE TABLE IF NOT EXISTS delivery_fallbacks (
                 summary_id TEXT PRIMARY KEY, route_json TEXT NOT NULL,
                 unavailable_json TEXT NOT NULL);
@@ -799,21 +802,61 @@ class Store:
                 self.db.execute("UPDATE effects SET status='unavailable',error='route_session_unavailable' WHERE id=? AND status='pending'", (row["id"],))
         return {"status": "rerouted" if redirect else "unavailable", "kind": row["kind"]}
 
+    def reconcile_context(self, gateway, clock, deadline):
+        # Maintenance only: pending delivery always wins. Persist reservations
+        # before IO so failures/restarts cannot hammer history or pin oldest.
+        now = clock().timestamp()
+        if now < self.get("context_reconcile_after", 0):
+            return {"status": "quiet"}
+        uncertain = self.db.execute("""SELECT e.* FROM effects e
+            LEFT JOIN context_reconciliation r ON r.effect_id=e.id
+            WHERE e.status='unknown' AND e.kind='context'
+              AND COALESCE(r.next_attempt,0)<=?
+            ORDER BY COALESCE(r.attempted_at,0),e.rowid LIMIT 1""", (now,)).fetchone()
+        if not uncertain:
+            return {"status": "quiet"}
+        if deadline is not None and deadline - time.monotonic() < 3:
+            return {"status": "deferred", "kind": "context"}
+        with self.db:
+            self.put("context_reconcile_after", now + 60)
+            self.db.execute("INSERT OR REPLACE INTO context_reconciliation VALUES (?,?,?,?,?)",
+                            (uncertain["id"], now, now + 300, "attempting", None))
+        tick_checkpoint("context_reconcile")
+        try:
+            receipt = gateway.find(uncertain["target"], "MAIL-" + uncertain["id"])
+            tick_checkpoint("reconcile_result")
+        except Exception as exc:
+            # No exception text, subprocess output or message content escapes.
+            cause = str(exc) if isinstance(exc, MailError) and str(exc) in (
+                "command_failed", "command_failed_or_timeout", "delivery_budget_exhausted",
+                "context_history_invalid") else "context_reconcile_exception"
+            with self.db:
+                self.db.execute("UPDATE context_reconciliation SET outcome='error',error=? WHERE effect_id=?",
+                                (cause, uncertain["id"]))
+            try:
+                alert = record_error(self.state_dir, "mail-delivery", "context_reconcile_failed", uncertain["id"])
+            except Exception:
+                # The maintenance outcome is already durable. Error reporting
+                # failure must not discard independently ingested mail either.
+                alert = {"status": "unavailable", "error": "reconcile_alert_record_failed"}
+            return {"status": "quiet", "error": "context_reconcile_failed",
+                    "phase": "context_reconcile", "cause": cause, "retained": True,
+                    "error_outbox": alert}
+        with self.db:
+            self.db.execute("UPDATE context_reconciliation SET outcome=?,error=NULL WHERE effect_id=?",
+                            ("found" if receipt else "absent", uncertain["id"]))
+            if receipt:
+                self.db.execute("UPDATE effects SET status='sent',receipt=?,error=NULL WHERE id=? AND status='unknown'",
+                                (receipt, uncertain["id"]))
+        return {"status": "reconciled" if receipt else "quiet", "kind": "context"}
+
     def dispatch_one(self, gateway, telegram, clock=utcnow, deadline=None):
         # FIFO summaries, contexts first WITHIN each summary. New contexts cannot
         # starve an older ready notification. Held effects are never retried.
         row = self.db.execute("SELECT e.* FROM effects e JOIN summaries s ON s.id=e.summary_id WHERE e.status='pending' AND (e.kind='context' OR ?=1) ORDER BY CASE WHEN e.kind LIKE 'original:%' THEN 1 ELSE 0 END,s.rowid,CASE e.kind WHEN 'context' THEN 0 ELSE 1 END,e.rowid LIMIT 1",
                               (int(day(clock())),)).fetchone()
         if not row:
-            uncertain = self.db.execute("SELECT * FROM effects WHERE status='unknown' AND kind='context' ORDER BY rowid LIMIT 1").fetchone()
-            if uncertain:
-                receipt = gateway.find(uncertain["target"], "MAIL-" + uncertain["id"])
-                tick_checkpoint("reconcile_result")
-                if receipt:
-                    with self.db:
-                        self.db.execute("UPDATE effects SET status='sent',receipt=?,error=NULL WHERE id=?", (receipt, uncertain["id"]))
-                    return {"status": "reconciled", "kind": "context"}
-            return {"status": "quiet"}
+            return self.reconcile_context(gateway, clock, deadline)
         if deadline is not None and deadline - time.monotonic() < 2:
             return {"status": "deferred", "kind": row["kind"]}
         summary = json.loads(self.db.execute("SELECT payload FROM summaries WHERE id=?", (row["summary_id"],)).fetchone()[0])
@@ -910,6 +953,9 @@ class Store:
                 "effects": [dict(r) for r in self.db.execute("SELECT kind,status,count(*) AS count FROM effects GROUP BY kind,status")],
                 "held": [dict(r) for r in self.db.execute("SELECT id,kind,target,status,error FROM effects WHERE status IN ('unknown','rejected') ORDER BY rowid LIMIT 30")],
                 "delivery_fallbacks": [dict(r) for r in self.db.execute("SELECT * FROM delivery_fallbacks ORDER BY rowid LIMIT 30")],
+                "context_reconciliation": [dict(r) for r in self.db.execute(
+                    "SELECT r.* FROM context_reconciliation r JOIN effects e ON e.id=r.effect_id "
+                    "WHERE e.status='unknown' ORDER BY r.attempted_at DESC LIMIT 30")],
                 "legacy_pending": self.get("legacy_pending")}
 
 
@@ -932,7 +978,8 @@ def poll(cursor):
 
 
 def main(argv=None):
-    global _tick_deadline, _tick_started, _tick_stage_fd
+    global _tick_deadline, _tick_started, _tick_stage_fd, _tick_phase
+    _tick_phase = "initializing"
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--state-dir", type=Path, default=STATE)
     parser.add_argument("--routes", type=Path, default=STATE / "routes.json")
@@ -1223,7 +1270,8 @@ def main(argv=None):
                 dispatched = ledger.dispatch_error(Telegram())
             except Exception:
                 pass  # Alert remains durable, including unknown transport outcomes.
-        out = {"status": "error", "error": code, "error_outbox": alert, "dispatch": dispatched}
+        out = {"status": "error", "error": code, "phase": _tick_phase,
+               "error_outbox": alert, "dispatch": dispatched}
         if isinstance(exc, MailError) and exc.diagnostic is not None:
             out["validation"] = exc.diagnostic
         print(canonical(out))

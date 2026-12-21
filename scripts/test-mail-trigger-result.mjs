@@ -20,3 +20,10 @@ for (const [value,expected] of [
  [null,/contract_missing/],
 ]) assert.throws(()=>parse(value),expected);
 console.log('16 adapter cases PASS (4 success envelopes, 12 fail-closed cases)');
+
+for (const stdout of ['secret@example.invalid', '{invalid', JSON.stringify({status:'error',phase:'secret',error:'private_text'}), 'x'.repeat(65537)]) {
+  assert.throws(()=>parse({...ok,exitCode:1,aggregated:stdout}), e=>e.message==='mail_trigger_exec_exit_1');
+}
+assert.throws(()=>parse({...ok,exitCode:1,aggregated:JSON.stringify({status:'error',phase:'context_reconcile',error:'command_failed_or_timeout',details:'secret'})}),
+  e=>e.message==='mail_trigger_exec_exit_1;phase=context_reconcile;code=command_failed_or_timeout');
+console.log('5 safe exit diagnostic cases PASS');
