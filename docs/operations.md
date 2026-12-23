@@ -371,3 +371,27 @@ Rollback: restore the prior router source. Additive maintenance tables/meta may
 remain; never reset unknown effects, receipts or mailbox cursor. Older code ignores
 the finite budget and resumes its periodic lookups/alerts, so rollback loses this
 protection. Updating source does not mutate existing error-outbox records.
+
+### Personal verified-original display
+
+With the exact personal originals destination explicitly enabled, a single-mail
+notification may include two sibling Telegram HTML expandable blockquotes: analysis
+and verified original. The combined visible entity-decoded UTF-16 length is capped
+at 4000 (below Telegram's 4096). Multi-mail, busy delivery, low remaining budget,
+unavailable content and overflow use the existing independent original effects,
+maximum five parts with explicit incomplete/source-retained notice. Presentation is
+frozen before notify intent; bundled effects cannot replay an original after a lost
+ACK. A later manifest remains eligible at separate-original dispatch. No changes
+to routing, ACK policy, source content, context payload or authorization.
+
+A terminal single-level plain-text reply quote can be hidden **in display only**
+when the verified raw reply headers identify one unambiguous locally stored parent,
+an `On … wrote:` attribution exists, and its entire dequoted tail matches the
+verified plain parent (whitespace folding permits line wrapping and blank quotes).
+The marker explicitly says the repeat is hidden and the source retained. Missing
+headers/content, inline responses, nested quotes, HTML and fenced code are preserved.
+This is deliberately conservative, not a general quote/signature remover.
+
+Reference: https://core.telegram.org/bots/api#formatting-options. Client-side
+collapse/expand appearance still requires a separately authorized Telegram check;
+offline structural tests do not prove rendering by a particular client.

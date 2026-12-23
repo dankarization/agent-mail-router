@@ -27,6 +27,10 @@ class OriginalTests(unittest.TestCase):
         self.allowed['route_id'] = self.route['id']
         self.policy = patch.object(settings, 'ORIGINAL_QUOTE_DESTINATION', self.allowed)
         self.policy.start()
+        # These fixtures exercise the separate/overflow presentation.
+        separate = patch.object(original, "combined_notification", return_value=None)
+        separate.start()
+        self.addCleanup(separate.stop)
         self.content_patch = patch.object(m, 'CONTENT_ROOT', self.root / 'content')
         self.content_patch.start()
         self.store = m.Store(self.root / 'mail.sqlite3', {self.route['id']: self.route})

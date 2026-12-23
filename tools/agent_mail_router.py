@@ -864,6 +864,10 @@ class Store:
                                 (receipt, uncertain["id"]))
         return {"status": "reconciled" if receipt else "quiet", "kind": "context"}
 
+    def original_parent(self, message_id):
+        rows = self.db.execute("SELECT payload FROM mail WHERE message_id=? LIMIT 2", (message_id,)).fetchall()
+        return json.loads(rows[0][0]) if len(rows) == 1 else None
+
     def dispatch_one(self, gateway, telegram, clock=utcnow, deadline=None):
         # FIFO summaries, contexts first WITHIN each summary. New contexts cannot
         # starve an older ready notification. Held effects are never retried.
@@ -911,6 +915,31 @@ class Store:
                            fallback=fallback if row["kind"] == "notify" else None)
         if fallback and row["kind"] == "notify":
             route = json.loads(fallback["route_json"])
+        if row['kind'] == 'notify' and summary.get('original_jobs') and not fallback:
+            from agent_mail_original import personal_route, original_quotes, combined_notification
+            if personal_route(route) and row['target'] == route.get('parent'):
+                # Frozen before intent. Retry never changes the chosen presentation.
+                if 'original_display' not in summary:
+                    busy = self.db.execute("SELECT 1 FROM effects WHERE summary_id!=? AND status='pending' AND kind!='context' LIMIT 1", (row['summary_id'],)).fetchone()
+                    if len(summary['original_jobs']) == 1 and not busy and (deadline is None or deadline - time.monotonic() >= 6):
+                        for job in summary['original_jobs'].values():
+                            if job['quotes'] is None:
+                                job['quotes'] = original_quotes(CONTENT_ROOT, job['message'], self.original_parent)
+                    summary['original_display'] = ('combined' if combined_notification(text, summary['original_jobs']) else 'separate')
+                    if summary['original_display'] == 'separate':
+                        # Late manifest remains eligible at separate dispatch.
+                        for job in summary['original_jobs'].values():
+                            job['quotes'] = None
+                    with self.db:
+                        self.db.execute("UPDATE summaries SET payload=? WHERE id=?", (canonical(summary), row['summary_id']))
+                if summary['original_display'] == 'combined':
+                    combined = combined_notification(text, summary['original_jobs'])
+                    if combined is not None:
+                        text = combined
+                        # Atomically suppress sibling jobs before intent. Unknown notify
+                        # must never be followed by a second copy of the original.
+                        with self.db:
+                            self.db.execute("UPDATE effects SET status='bundled',error=NULL WHERE summary_id=? AND kind LIKE 'original:%' AND status='pending'", (row['summary_id'],))
         if is_quote:
             pieces = row['kind'].split(':')
             jobs = summary.get('original_jobs')
@@ -920,7 +949,7 @@ class Store:
                     from agent_mail_original import original_quotes, MAX_AUTO_PARTS
                     # One bounded local read; no IMAP, model or content acquisition.
                     # Persist even an unavailable result: no retry loop or FIFO wait.
-                    job['quotes'] = original_quotes(CONTENT_ROOT, job['message'])[:MAX_AUTO_PARTS]
+                    job['quotes'] = original_quotes(CONTENT_ROOT, job['message'], self.original_parent)[:MAX_AUTO_PARTS]
                     with self.db:
                         self.db.execute("UPDATE summaries SET payload=? WHERE id=?",
                                         (canonical(summary), row['summary_id']))
