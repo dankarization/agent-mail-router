@@ -94,6 +94,11 @@
       "sha256": "1c8aa7831eb858090e7b51cbeacbd26aedd27a2a26ba2686c6febe9f5437ecbb"
     },
     {
+      "path": "docs/verified-packages.md",
+      "bytes": 2220,
+      "sha256": "fa0b2458db42eadd60e12a63412cbaaad4b808934006672f3e40720dd6d23323"
+    },
+    {
       "path": "docs/watchdog.md",
       "bytes": 11147,
       "sha256": "9b1aec1614c525a971deff52a6ef41f0cc63598983ca1562a0115b43018e9d5d"
@@ -192,6 +197,11 @@
       "path": "tools/agent_mail_original.py",
       "bytes": 7500,
       "sha256": "a73163e6ba47beaa651ef29a82e94a05dd80e7d7e9347e3b1afaf0e91e506c8c"
+    },
+    {
+      "path": "tools/agent_mail_package.py",
+      "bytes": 6104,
+      "sha256": "67305415916ee27bdc89045403df1e057636fde736cc074a4f4baba0b7cafa10"
     },
     {
       "path": "tools/agent_mail_readonly.py",
@@ -327,6 +337,11 @@
       "path": "tools/tests/test_agent_mail_original.py",
       "bytes": 15080,
       "sha256": "7fe8ea74b27274fe883a77d5d951f3ca6dfdbb5d9e329435bd620c34faa41374"
+    },
+    {
+      "path": "tools/tests/test_agent_mail_package.py",
+      "bytes": 4625,
+      "sha256": "dafeb1b0bfed94ee41fd6e8e66322049a1ce1d5d155e0e2635d151f38920ff6e"
     },
     {
       "path": "tools/tests/test_agent_mail_portability.py",
